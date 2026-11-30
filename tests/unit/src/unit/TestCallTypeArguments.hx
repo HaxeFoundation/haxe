@@ -135,6 +135,12 @@ class TestCallTypeArguments extends Test {
 		eq(2, dependent.<Array<Int>, Int>([1], 2));
 	}
 
+	function testIntLiteralComparison() {
+		var x = 2;
+		t(1.<x);
+		f(3.<x);
+	}
+
 	function testErrors() {
 		t(HelperMacros.typeError(pair.<Int>(1, 2)));
 		t(HelperMacros.typeError(pair.<String, Int>(1, 2)));
