@@ -1999,20 +1999,6 @@ let rec tcpp_class_from_tclass ctx ids slots class_def class_params =
     gc_container variables parent Current
   in
 
-  (* Static functions can have their closure objects pre-allocated, do that in the boot section of the class *)
-  let wants_closures =
-    let needs_closures func =
-      match get_meta_string func.tcf_field.cf_meta Meta.Native with
-      | Some _ ->
-        false
-      | _ when (not func.tcf_is_virtual || not func.tcf_is_overriding) && func.tcf_is_reflective ->
-        true
-      | _ ->
-        false
-    in
-    List.exists needs_closures static_functions
-  in
-
   let flags = 0
     |> (fun f -> if scriptable && not class_def.cl_private then set_tcpp_class_flag f Scriptable else f)
     |> (fun f -> if can_quick_alloc class_def then set_tcpp_class_flag f QuickAlloc else f)
@@ -2022,7 +2008,7 @@ let rec tcpp_class_from_tclass ctx ids slots class_def class_params =
     |> (fun f -> if has_set_static_field class_def then set_tcpp_class_flag f StaticSet else f)
     |> (fun f -> if has_get_fields class_def then set_tcpp_class_flag f GetFields else f)
     |> (fun f -> if has_compare_field class_def then set_tcpp_class_flag f Compare else f)
-    |> (fun f -> if has_boot_field class_def || wants_closures then set_tcpp_class_flag f Boot else f)
+    |> (fun f -> if has_boot_field class_def then set_tcpp_class_flag f Boot else f)
   in
 
   let meta_field = List.find_opt (fun field -> field.cf_name = "__meta__") class_def.cl_ordered_statics |> Option.map (fun f -> Option.get f.cf_expr) in
