@@ -1808,10 +1808,29 @@ let rec tcpp_class_from_tclass ctx ids slots class_def class_params =
   let cpp_type_of = cpp_type_of ctx.ctx_common.basic in
   let retype_func_arg = retype_func_arg ctx.ctx_common.basic in
 
+  (* A method's argument with a constant default keeps its scalar type, printed as ::hx::Null<T> and read with .Default, so a call
+     passing a number allocates nothing. Its function value (gen's callable_arg_type) takes the argument as Dynamic,
+     which ::hx::Null<T> converts from, null included. A closure captures the body's copy, not the argument, so an override's
+     signature doesn't depend on what its body captures. A default that isn't a constant and a dynamic method's arguments,
+     whose function is a field's value, stay as they were. *)
+  let retype_method_arg v i =
+    let arg = retype_func_arg v i in
+    match i with
+    | Some { eexpr = TConst TNull } | None -> arg
+    | Some { eexpr = TConst _ } ->
+      (match cpp_type_of with_stack_value_type v.v_type with
+      | TCppScalar _ as scalar -> { arg with tcppv_type = scalar }
+      | _ -> arg)
+    | Some _ -> arg
+  in
+
   let create_function field func = {
     tcf_field = field;
     tcf_name = native_field_name_remap field;
-    tcf_args = List.map (fun (v, i) -> retype_func_arg v i, i) func.tf_args;
+    tcf_args =
+      (match field.cf_kind with
+      | Method MethDynamic -> List.map (fun (v, i) -> retype_func_arg v i, i) func.tf_args
+      | _ -> List.map (fun (v, i) -> retype_method_arg v i, i) func.tf_args);
     tcf_func = func;
     tcf_is_virtual = not (has_meta Meta.NonVirtual field.cf_meta);
     tcf_is_reflective = reflective class_def field;

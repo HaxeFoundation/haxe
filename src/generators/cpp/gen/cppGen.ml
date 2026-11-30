@@ -107,9 +107,16 @@ let cpp_no_debug_synbol ctx var =
 
 let cpp_debug_var_visible ctx var = not (cpp_no_debug_synbol ctx (fst var))
 
+(* A function value takes a scalar argument with a constant default as Dynamic, so a null passed to it takes the default. *)
+let callable_arg_type (v, o) =
+  match o with
+  | Some { eexpr = TConst TNull } -> v.tcppv_type
+  | Some { eexpr = TConst _ } when is_cpp_scalar v.tcppv_type -> TCppDynamic
+  | _ -> v.tcppv_type
+
 let cpp_callable_args arguments prefix =
   let make_arg (v, o) =
-    let return   = tcpp_to_string v.tcppv_type in
+    let return   = tcpp_to_string (callable_arg_type (v, o)) in
     let prefixed = match o with
     | Some {eexpr = TConst TNull} -> v.tcppv_name
     | Some _ -> prefix ^ v.tcppv_name
@@ -125,7 +132,7 @@ let cpp_callable_signaure closure =
 
 let func_to_callable_string wrapper func =
   let return_str    = tcpp_to_string func.tcf_return in
-  let arguments_str = func.tcf_args |> List.map (fun (v, _) -> v.tcppv_type) |> List.map tcpp_to_string |> String.concat "," in
+  let arguments_str = func.tcf_args |> List.map callable_arg_type |> List.map tcpp_to_string |> String.concat "," in
 
   Printf.sprintf "%s< %s (%s) >" wrapper return_str arguments_str
 
