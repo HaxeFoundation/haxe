@@ -351,7 +351,11 @@ let unify_field_call ctx fa el_typed el p inline =
 				| [],[] ->
 					()
 				| TMono m :: monos',(t,pt) :: tl' ->
-					(try Monomorph.bind m t with Unify_error l -> raise_error_msg (Call_error (Could_not_unify (Unify l))) pt);
+					(try match m.tm_type with
+						(* bound by the constraint check of an earlier type argument *)
+						| Some t' -> type_eq EqStrict t' t
+						| None -> Monomorph.bind m t
+					with Unify_error l -> raise_error_msg (Call_error (Could_not_unify (Unify l))) pt);
 					loop monos' tl'
 				| [],_ | _,[] ->
 					let expected = List.length monos in

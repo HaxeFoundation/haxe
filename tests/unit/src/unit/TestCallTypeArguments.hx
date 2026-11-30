@@ -53,6 +53,10 @@ class TestCallTypeArguments extends Test {
 		return {a: a, b: b};
 	}
 
+	static function dependent<T:Array<U>, U>(a:T, b:U):U {
+		return b;
+	}
+
 	function testInstanceCall() {
 		var input = new Document().find.<InputElement>("name");
 		eq("input", input.value);
@@ -127,6 +131,10 @@ class TestCallTypeArguments extends Test {
 		eq(2, structural.<{x:Int, y:Int}>({x: 1, y: 2}).y);
 	}
 
+	function testDependentParams() {
+		eq(2, dependent.<Array<Int>, Int>([1], 2));
+	}
+
 	function testErrors() {
 		t(HelperMacros.typeError(pair.<Int>(1, 2)));
 		t(HelperMacros.typeError(pair.<String, Int>(1, 2)));
@@ -135,5 +143,7 @@ class TestCallTypeArguments extends Test {
 		t(HelperMacros.typeError(structural.<{y:Int}>({y: 1})));
 		t(HelperMacros.typeError(pair.<Int, Int, Int>(1, 2)));
 		t(HelperMacros.typeError(variable.<Int>(1)));
+		t(HelperMacros.typeError(dependent.<Array<Int>, String>([1], "s")));
+		t(HelperMacros.typeError(dependent.<Array<Int>, Float>([1], 1.5)));
 	}
 }
