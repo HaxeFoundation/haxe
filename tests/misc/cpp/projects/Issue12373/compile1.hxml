@@ -1,0 +1,3 @@
+Compile1
+--cpp bin
+-D no-compilation
