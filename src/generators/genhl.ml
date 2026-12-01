@@ -3405,15 +3405,16 @@ and eval_expr ctx e =
 		let rtrap = alloc_tmp ctx HDyn in
 		op ctx (OTrap (rtrap,-1)); (* loop *)
 		ctx.m.mtrys <- ctx.m.mtrys + 1;
-		if compare_version ctx.hl_ver "1.16.0" >= 0 then begin
+		(* no OCatch catches everything *)
+		if compare_version ctx.hl_ver "1.16.0" >= 0 && not (List.exists (fun (v,_) -> Meta.has Meta.ExceptionTypeCheck v.v_meta) catches) then begin
 			let catched_types = ref [] in
 			let rec find_meta e =
 				(match e.eexpr with
 				(* Std.isOfType(e, t) *)
-				| TMeta ((Meta.ExceptionTypeCheck,_,_),{eexpr=TCall(_,_::[{eexpr=TTypeExpr(mt)}])}) ->
+				| TMeta ((Meta.ExceptionTypeCheck,_,_),{eexpr=TCall(_,_::[{eexpr=TTypeExpr(mt)}])})
+				| TMeta ((Meta.ExceptionTypeCheck,_,_),{eexpr=TUnop(Not,Prefix,{eexpr=TCall(_,_::[{eexpr=TTypeExpr(mt)}])})}) ->
 					catched_types := fst (type_global ctx mt e.epos) :: !catched_types
-				| TMeta ((Meta.ExceptionTypeCheck,_,_),{eexpr=TConst(TBool(true))}) ->
-					catched_types := core_type_global ctx "Dynamic" :: !catched_types
+				| TTry _ -> ()
 				| _ -> Type.iter find_meta e
 				)
 			in
