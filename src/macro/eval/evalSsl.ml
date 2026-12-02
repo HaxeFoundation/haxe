@@ -195,7 +195,9 @@ let init_fields init_fields builtins =
 		"setSocket", vifun1 (fun vthis socket ->
 			let conn = as_connection vthis in
 			let socket = as_socket socket in
-			Connection.set_bio conn socket socket_send socket_receive;
+			if Connection.supports_set_socket then 
+				Connection.set_socket conn socket
+			else Connection.set_bio conn socket socket_send socket_receive;
 			vnull
 		);
 		"setHostname", vifun1 (fun vthis name ->

@@ -14,7 +14,7 @@ If any of these fail, run `extra/agent-setup.sh` from the repository root (`--no
 - Pass `--no-build` to only set up the toolchain, or `--no-haxelib` to skip haxelib and its libraries
 - Building haxelib by hand additionally needs the git submodules (`git submodule update --init --recursive`) before `make haxelib`
 
-Anywhere else (other systems, Windows, manual setups), follow `extra/BUILDING.md`. The compiler needs OCaml 5.0+ with dune 3.17+ (managed via opam; `opam install haxe --deps-only` installs the OCaml dependencies after pinning the local checkout), the native libraries PCRE2, zlib and mbedTLS 3.x (4.x not yet supported), and the Neko VM for building haxelib. `make` builds everything; on Windows use `Makefile.win`.
+Anywhere else (other systems, Windows, manual setups), follow `extra/BUILDING.md`. The compiler needs OCaml 5.0+ with dune 3.17+ (managed via opam; `opam install haxe --deps-only` installs the OCaml dependencies after pinning the local checkout), the native libraries PCRE2, zlib and OpenSSL, and the Neko VM for building haxelib. `make` builds everything; on Windows use `Makefile.win`.
 
 ## Which `haxe` Runs
 - `-lib` needs `haxelib` on PATH, and haxelib in turn runs `haxe` from PATH; `extra/agent-setup.sh` links both into `/usr/local/bin`, unless an installed haxe or haxelib is already there (it then warns and leaves it alone)

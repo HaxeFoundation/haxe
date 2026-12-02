@@ -70,6 +70,8 @@ module Connection : sig
   val create : Config.t -> t
 
   val set_bio : t -> 'a -> ('a -> bytes -> int) -> ('a -> bytes -> int) -> unit
+  val supports_set_socket : bool
+  val set_socket : t -> Unix.file_descr -> unit
   val set_hostname : t -> string -> unit
 
   val handshake : t -> bool

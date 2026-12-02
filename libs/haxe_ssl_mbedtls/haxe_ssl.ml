@@ -129,6 +129,9 @@ module Connection = struct
 
     let set_bio conn v send recv =
         mbedtls_ssl_set_bio conn v send recv
+
+    let supports_set_socket = false
+    let set_socket conn socket = failwith "Unimplemented"
     
     let handshake conn =
         mbedtls_ssl_handshake conn
