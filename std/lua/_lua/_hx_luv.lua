@@ -1,4 +1,4 @@
-if package.loaded.luv then
+if package and package.loaded.luv then
   _hx_luv = _G.require("luv");
 else
   _hx_luv = {
