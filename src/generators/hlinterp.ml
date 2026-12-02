@@ -2539,8 +2539,12 @@ let check comerror code =
 				if f = 0 then ignore(rtype r) else ignore(tfield r (f - 1) false)
 			| OAsm (_,_,r) ->
 				if r > 0 then ignore(rtype (r - 1))
-			| OCatch _ ->
-				()
+			| OCatch g ->
+				if i = 0 || (match f.code.(i - 1) with OTrap _ | OCatch _ -> false | _ -> true) then
+					error "OCatch should follow OTrap or OCatch";
+				(match code.globals.(g) with
+				| HObj p when (try snd (resolve_field p 0) = HType with Not_found -> false) -> ()
+				| t -> error ("OCatch global should be a type object and not " ^ tstr t))
 		) f.code
 		(* TODO : check that all path correctly initialize NULL values and reach a return *)
 	in
