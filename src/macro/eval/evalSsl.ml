@@ -3,66 +3,58 @@ open EvalValue
 open EvalEncode
 open EvalDecode
 open EvalExceptions
-open Mbedtls
+open Haxe_ssl
 
-let as_x509_crt vthis = match vthis with
-	| VInstance {ikind = IMbedtlsX509Crt i} -> i
-	| _ -> unexpected_value vthis "X509Crt"
+let as_cert vthis = match vthis with
+	| VInstance {ikind = ISslCertificate i} -> i
+	| _ -> unexpected_value vthis "sys.ssl.Certificate"
+let encode_cert crt =
+	encode_instance key_sys_ssl_Certificate ~kind:(ISslCertificate crt)
+
+let decode_digest_algorithm alg = match decode_string alg with 
+	| "MD5" -> Digest.MD5
+	| "SHA1" -> Digest.SHA1
+	| "SHA224" -> Digest.SHA224
+	| "SHA256" -> Digest.SHA256
+	| "SHA384" -> Digest.SHA384
+	| "SHA512" -> Digest.SHA512
+	| "RIPEMD160" -> Digest.RIPEMD160
+	| _ -> unexpected_value alg "sys.ssl.DigestAlgorithm"
+
+let as_key vthis = match vthis with
+	| VInstance {ikind = ISslKey i} -> i
+	| _ -> unexpected_value vthis "sys.ssl.Key"
+let encode_key key = encode_instance key_sys_ssl_Key ~kind:(ISslKey key)
+let as_connection vthis = match vthis with
+	| VInstance {ikind = ISslConnection i} -> i
+	| _ -> unexpected_value vthis "eval.ssl.Ssl"
+let encode_connection conn = encode_instance key_eval_ssl_Ssl ~kind:(ISslConnection conn)
+
+let decode_verify_mode v = match decode_int v with
+	| 0 -> Config.Required
+	| 1 -> Config.Optional
+	| 2 -> Config.None
+	| _ -> unexpected_value v "eval.ssl.Config.VerifyMode"
 
 let as_config vthis = match vthis with
-	| VInstance {ikind = IMbedtlsConfig i} -> i
-	| _ -> unexpected_value vthis "Config"
+	| VInstance {ikind = ISslConfig i} -> i
+	| _ -> unexpected_value vthis "eval.ssl.Config"
+let encode_config conf = encode_instance key_eval_ssl_Config ~kind:(ISslConfig conf)
 
 let as_socket vthis = match vthis with
 	| VInstance {ikind = ISocket sock} -> sock
 	| _ -> unexpected_value vthis "NativeSocket"
 
-let as_ctr_drbg vthis = match vthis with
-	| VInstance {ikind = IMbedtlsCtrDrbg i} -> i
-	| _ -> unexpected_value vthis "CtrDrbg"
-
-let as_entropy vthis = match vthis with
-	| VInstance {ikind = IMbedtlsEntropy i} -> i
-	| _ -> unexpected_value vthis "Entropy"
-
-let as_pk_context vthis = match vthis with
-	| VInstance {ikind = IMbedtlsPkContext i} -> i
-	| _ -> unexpected_value vthis "PkContext"
-
-let as_ssl vthis = match vthis with
-	| VInstance {ikind = IMbedtlsSsl ctx} -> ctx
-	| _ -> unexpected_value vthis "Ssl"
+let raise_ssl s = EvalContext.exc_string s
 
 let init_constructors add =
-	add key_mbedtls_Config
-		(fun _ ->
-			let cfg = mbedtls_ssl_config_init() in
-			encode_instance key_mbedtls_Config ~kind:(IMbedtlsConfig cfg)
+	add key_eval_ssl_Config
+		(fun args ->
+			match args with [is_server] -> encode_config (Config.create (decode_bool is_server)) | _ -> Globals.die "" __LOC__
 		);
-	add key_mbedtls_CtrDrbg
-		(fun _ ->
-			let ctr = mbedtls_ctr_drbg_init() in
-			encode_instance key_mbedtls_CtrDrbg ~kind:(IMbedtlsCtrDrbg ctr)
-		);
-	add key_mbedtls_Entropy
-		(fun _ ->
-			let entropy = mbedtls_entropy_init() in
-			encode_instance key_mbedtls_Entropy ~kind:(IMbedtlsEntropy entropy)
-		);
-	add key_mbedtls_PkContext
-		(fun _ ->
-			let pk = mbedtls_pk_init() in
-			encode_instance key_mbedtls_PkContext ~kind:(IMbedtlsPkContext pk)
-		);
-	add key_mbedtls_Ssl
-		(fun _ ->
-			let ssl = mbedtls_ssl_init() in
-			encode_instance key_mbedtls_Ssl ~kind:(IMbedtlsSsl ssl)
-		);
-	add key_mbedtls_X509Crt
-		(fun _ ->
-			let cert = mbedtls_x509_crt_init() in
-			encode_instance key_mbedtls_X509Crt ~kind:(IMbedtlsX509Crt cert)
+	add key_eval_ssl_Ssl
+		(fun args ->
+			match args with [conf] -> encode_connection (Connection.create (as_config conf)) | _ -> Globals.die "" __LOC__
 		)
 
 let init_fields init_fields builtins =
@@ -73,130 +65,161 @@ let init_fields init_fields builtins =
 		Unix.recv socket bytes 0 (Bytes.length bytes) []
 	in
 	let native_cert this =
-		as_x509_crt (EvalField.field this (hash "native"))
+		as_cert this
 	in
-	init_fields builtins (["sys";"ssl"],"Certificate") [] [
+	init_fields builtins (["sys";"ssl"],"Certificate") [
+		"loadFile",vfun1 (fun file ->
+			encode_cert (try Certificate.from_file (Vfs.resolve (decode_string file)) with Haxe_ssl.Error e -> raise_ssl e)
+		);
+		"loadPath",vfun1 (fun path ->
+			encode_cert (try Certificate.from_path (Vfs.resolve (decode_string path)) with Haxe_ssl.Error e -> raise_ssl e)
+		);
+		"fromString",vfun1 (fun str ->
+			encode_cert (try Certificate.from_string (decode_string str) with Haxe_ssl.Error e -> raise_ssl e)
+		);
+		"loadDefaults",vfun0 (fun () -> encode_cert (try Certificate.load_defaults () with Haxe_ssl.Error e -> raise_ssl e))
+	] [
+		"get_commonName",vifun0 (fun this ->
+			let x509_crt = native_cert this in
+			match Certificate.get_subject x509_crt "CN" with
+			| Some s -> encode_string s
+			| None -> vnull
+		);
 		"get_altNames",vifun0 (fun this ->
 			let x509_crt = native_cert this  in
-			let a = hx_cert_get_alt_names x509_crt in
+			let a = Certificate.get_alt_names x509_crt in
 			VArray (EvalArray.create (Array.map encode_string a))
 		);
 		"get_notAfter",vifun0 (fun this ->
 			let x509_crt = native_cert this  in
-			let f = hx_cert_get_notafter x509_crt in
+			let f = Certificate.get_not_after x509_crt in
 			encode_instance key_Date ~kind:(IDate f)
 		);
 		"get_notBefore",vifun0 (fun this ->
 			let x509_crt = native_cert this in
-			let f = hx_cert_get_notbefore x509_crt in
+			let f = Certificate.get_not_before x509_crt in
 			encode_instance key_Date ~kind:(IDate f)
 		);
 		"issuer",vifun1 (fun this field ->
 			let x509_crt = native_cert this in
-			match hx_cert_get_issuer x509_crt (decode_string field) with
+			match Certificate.get_issuer x509_crt (decode_string field) with
 			| Some s -> encode_string s
 			| None -> vnull
 		);
 		"subject",vifun1 (fun this field ->
 			let x509_crt = native_cert this in
-			match hx_cert_get_subject x509_crt (decode_string field) with
+			match Certificate.get_subject x509_crt (decode_string field) with
 			| Some s -> encode_string s
 			| None -> vnull
 		);
-	];
-	init_fields builtins (["sys";"ssl"],"Mbedtls") [
-		"loadDefaults",vfun1 (fun this ->
-			vint (hx_cert_load_defaults (as_x509_crt this));
-		);
-		"setSocket",vfun2 (fun this socket ->
-			let ctx = as_ssl this in
-			let socket = as_socket socket in
-			mbedtls_ssl_set_bio ctx socket socket_send socket_receive;
-			vnull
-		);
-	] [];
-	init_fields builtins (["mbedtls"],"X509Crt") [] [
 		"next",vifun0 (fun this ->
-			match mbedtls_x509_next (as_x509_crt this) with
-			| None -> vnull
-			| Some cert -> encode_instance key_mbedtls_X509Crt ~kind:(IMbedtlsX509Crt cert)
+			let crt = native_cert this in
+			match Certificate.next crt with
+			 | Some crt -> encode_instance key_sys_ssl_Certificate ~kind:(ISslCertificate crt)
+			 | None -> vnull
 		);
-		"parse",vifun1 (fun this bytes ->
-			vint (mbedtls_x509_crt_parse (as_x509_crt this) (decode_bytes bytes));
-		);
-		"parse_file",vifun1 (fun this path ->
-			vint (mbedtls_x509_crt_parse_file (as_x509_crt this) (Vfs.resolve (decode_string path)));
-		);
-		"parse_path",vifun1 (fun this path ->
-			vint (mbedtls_x509_crt_parse_path (as_x509_crt this) (Vfs.resolve (decode_string path)));
-		);
-	];
-	init_fields builtins (["mbedtls"],"Config") [] [
-		"authmode",vifun1 (fun this authmode ->
-			mbedtls_ssl_config_authmode (as_config this) (decode_int authmode);
-			vnull;
-		);
-		"ca_chain",vifun1 (fun this ca_chain ->
-			mbedtls_ssl_conf_ca_chain (as_config this) (as_x509_crt ca_chain);
-			vnull;
-		);
-		"defaults",vifun3 (fun this endpoint transport preset ->
-			vint (mbedtls_ssl_config_defaults (as_config this) (decode_int endpoint) (decode_int transport) (decode_int preset));
-		);
-		"rng",vifun1(fun this p_rng ->
-			mbedtls_ssl_config_rng (as_config this) (as_ctr_drbg p_rng);
+		"add",vifun1 (fun this pem ->
+			let crt = native_cert this in
+			(try Certificate.add_pem crt (decode_string pem) with Haxe_ssl.Error e -> raise_ssl e);
 			vnull
-		)
-	];
-	init_fields builtins (["mbedtls"],"CtrDrbg") [] [
-		"random",vifun2 (fun this output output_len ->
-			vint (mbedtls_ctr_drbg_random (as_ctr_drbg this) (decode_bytes output) (decode_int output_len));
 		);
-		"seed",vifun2(fun this entropy custom ->
-			vint (mbedtls_ctr_drbg_seed (as_ctr_drbg this) (as_entropy entropy) (match custom with VString s -> Some s.sstring | _ -> None))
-		)
+		"addDER",vifun1 (fun this der ->
+			let crt = native_cert this in
+			(try Certificate.add_der crt (decode_bytes der) with Haxe_ssl.Error e -> raise_ssl e);
+			vnull
+		);
 	];
-	init_fields builtins (["mbedtls"],"Error") [
-		"strerror",vfun1 (fun code -> encode_string (mbedtls_strerror (decode_int code)));
+	init_fields builtins (["sys"; "ssl"],"Digest") [
+		"make",vfun2 (fun data alg ->
+			let data = decode_bytes data in
+			let alg = decode_digest_algorithm alg in
+			encode_bytes (try Digest.make data alg with Haxe_ssl.Error e -> raise_ssl e)
+		);
+		"sign",vfun3 (fun data privKey alg ->
+			let data = decode_bytes data in
+			let privKey = as_key privKey in
+			let alg = decode_digest_algorithm alg in
+			encode_bytes (try Digest.sign data privKey alg with Haxe_ssl.Error e -> raise_ssl e)
+		);
+		"verify",vfun4 (fun data signature key alg ->
+			let data = decode_bytes data in
+			let signature = decode_bytes signature in
+			let key = as_key key in
+			let alg = decode_digest_algorithm alg in
+			vbool (try Digest.verify data signature key alg with Haxe_ssl.Error e -> raise_ssl e)
+		);
 	] [];
-	init_fields builtins (["mbedtls"],"PkContext") [] [
-		"parse_key",vifun3 (fun this key password rng ->
-			vint (mbedtls_pk_parse_key (as_pk_context this) (decode_bytes key) (match password with VNull -> None | _ -> Some (decode_string password)) (as_ctr_drbg rng));
+	init_fields builtins (["sys"; "ssl"], "Key") [
+		"loadFile", vfun3 (fun file isPublic pass ->
+			let file = Vfs.resolve (decode_string file) in
+			let isPublic = decode_optional decode_bool isPublic in
+			let pass = decode_optional decode_string pass in
+			encode_key (try Key.load_file file isPublic pass with Haxe_ssl.Error e -> raise_ssl e)
 		);
-		"parse_keyfile",vifun3 (fun this path password rng ->
-			vint (mbedtls_pk_parse_keyfile (as_pk_context this) (Vfs.resolve (decode_string path)) (match password with VNull -> None | _ -> Some (decode_string password)) (as_ctr_drbg rng));
+		"readPEM", vfun3 (fun data isPublic pass ->
+			let file = decode_string data in
+			let isPublic = decode_bool isPublic in
+			let pass = decode_optional decode_string pass in
+			encode_key (try Key.read_pem file isPublic pass with Haxe_ssl.Error e -> raise_ssl e)
 		);
-		"parse_public_key",vifun1 (fun this key ->
-			vint (mbedtls_pk_parse_public_key (as_pk_context this) (decode_bytes key));
+		"readDER", vfun2 (fun data isPublic ->
+			let data = decode_bytes data in
+			let isPublic = decode_bool isPublic in
+			encode_key (try Key.read_der data isPublic with Haxe_ssl.Error e -> raise_ssl e)
 		);
-		"parse_public_keyfile",vifun1 (fun this path ->
-			vint (mbedtls_pk_parse_public_keyfile (as_pk_context this) (Vfs.resolve (decode_string path)));
+	] [];
+	init_fields builtins (["eval"; "ssl"], "Config") [] [
+		"setVerifyMode", vifun1 (fun vthis mode ->
+			let conf = as_config vthis in
+			let mode = decode_verify_mode mode in
+			Config.set_verify_mode conf mode;
+			vnull
 		);
-	];
-	init_fields builtins (["mbedtls"],"Ssl") [] [
-		"get_peer_cert",vifun0 (fun this ->
-			match mbedtls_ssl_get_peer_cert (as_ssl this) with
-			| None -> vnull
-			| Some cert -> encode_instance key_mbedtls_X509Crt ~kind:(IMbedtlsX509Crt cert)
-		);
-		"handshake",vifun0 (fun this ->
-			vint (mbedtls_ssl_handshake (as_ssl this));
-		);
-		"read",vifun3(fun this buf pos len ->
-			vint (mbedtls_ssl_read (as_ssl this) (decode_bytes buf) (decode_int pos) (decode_int len);)
-		);
-		"set_hostname",vifun1 (fun this hostname ->
-			vint (mbedtls_ssl_set_hostname (as_ssl this) (decode_string hostname));
-		);
-		"setup",vifun1 (fun this conf ->
-			vint (mbedtls_ssl_setup (as_ssl this) (as_config conf))
-		);
-		"write",vifun3(fun this buf pos len ->
-			vint (mbedtls_ssl_write (as_ssl this) (decode_bytes buf) (decode_int pos) (decode_int len);)
+		"setCa", vifun1 (fun vthis ca ->
+			let conf = as_config vthis in
+			let ca = as_cert ca in
+			Config.set_ca_chain conf ca;
+			vnull
 		);
 	];
-	let statics a = List.map (fun (s,i) -> s,vint i) (Array.to_list a) in
-	init_fields builtins (["mbedtls"],"SslAuthmode") (statics (hx_get_ssl_authmode_flags())) [];
-	init_fields builtins (["mbedtls"],"SslEndpoint") (statics (hx_get_ssl_endpoint_flags())) [];
-	init_fields builtins (["mbedtls"],"SslPreset") (statics (hx_get_ssl_preset_flags())) [];
-	init_fields builtins (["mbedtls"],"SslTransport") (statics (hx_get_ssl_transport_flags())) [];
+	init_fields builtins (["eval"; "ssl"], "Ssl") [] [
+		"handshake", vifun0 (fun vthis  ->
+			let conn = as_connection vthis in
+			vbool (try
+				Connection.handshake conn
+			with
+				| Haxe_ssl.Error s -> raise_ssl s
+				| Haxe_ssl.Verify_error s -> EvalContext.exc_string ("Certificate verification failed: " ^ s)
+			);
+		);
+		"setSocket", vifun1 (fun vthis socket ->
+			let conn = as_connection vthis in
+			let socket = as_socket socket in
+			Connection.set_bio conn socket socket_send socket_receive;
+			vnull
+		);
+		"setHostname", vifun1 (fun vthis name ->
+			let conn = as_connection vthis in
+			let name = decode_string name in
+			Connection.set_hostname conn name;
+			vnull
+		);
+		"getPeerCertificate", vifun0 (fun vthis  ->
+			let conn = as_connection vthis in
+			encode_nullable encode_cert (Connection.get_peer_certificate conn)
+		);
+		"read", vifun3 (fun vthis buf pos len ->
+			let conn = as_connection vthis in
+			let buf = decode_bytes buf in
+			let pos = decode_int pos in
+			let len = decode_int len in
+			vint (try Connection.read conn buf pos len with Haxe_ssl.Error s -> raise_ssl s)
+		);
+		"write", vifun3 (fun vthis buf pos len ->
+			let conn = as_connection vthis in
+			let buf = decode_bytes buf in
+			let pos = decode_int pos in
+			let len = decode_int len in
+			vint (try Connection.write conn buf pos len with Haxe_ssl.Error s -> raise_ssl s)
+		);
+	]
