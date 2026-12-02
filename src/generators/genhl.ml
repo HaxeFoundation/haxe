@@ -5345,6 +5345,9 @@ let prepare_types types =
    and of the enum constructors, then their link *)
 exception Generation_failed of exn * Printexc.raw_backtrace
 
+let open_dump_file com file =
+	Path.create_file true "" [] [Gctx.defined_value_safe ~default:"dump" com Define.DumpPath; file]
+
 let generate_code ?(sequential=false) com =
 	let timer = Timer.start_timer com.timer_ctx in
 	let overrides = prepare_types com.types in
@@ -5426,7 +5429,7 @@ let generate_code ?(sequential=false) com =
 		DynArray.iter (fun o -> Array.iteri (fun i f -> if f.need_opt then DynArray.add todo (o,i)) o.o_funs) fresh;
 		let get_str = DynArray.get ctx.cstrings.arr in
 		if dump then begin
-			let ch = IO.output_channel (open_out_bin "dump/hlopt.txt") in
+			let ch = IO.output_channel (open_dump_file com "hlopt.txt") in
 			DynArray.iter (fun (o,i) ->
 				let f, dumpstr = Hlopt.optimize true get_str o.o_funs.(i) in
 				IO.nwrite_string ch dumpstr;
@@ -5517,7 +5520,7 @@ let generate com =
 	in
 
 	if dump then begin
-		let ch = open_out_bin "dump/hlcode.txt" in
+		let ch = open_dump_file com "hlcode.txt" in
 		Hlcode.dump (fun s -> output_string ch (s ^ "\n")) code;
 		close_out ch;
 	end;

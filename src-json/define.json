@@ -146,14 +146,14 @@
 		"define": "dump",
 		"signatureNeutral": true,
 		"doc": "Dump typed AST in dump subdirectory using specified mode or non-prettified default.",
-		"params": ["mode: pretty | record | position | legacy"]
+		"params": ["mode: pretty | record | position"]
 	},
 	{
 		"name": "DumpStage",
 		"define": "dump.stage",
 		"signatureNeutral": true,
 		"doc": "The compiler stage after which to generate the dump",
-		"params": ["stage: typing | casting | inlining | analyzing | dce"],
+		"params": ["stage: typing | casting | inlining | analyzing | sanitizing | dce"],
 		"default": "dce"
 	},
 	{
@@ -174,7 +174,7 @@
 		"name": "DumpIgnoreVarIds",
 		"define": "dump-ignore-var-ids",
 		"signatureNeutral": true,
-		"doc": "Remove variable IDs from non-pretty dumps (helps with diff).",
+		"doc": "Remove variable IDs from non-pretty dumps (helps with diff). Defined by default.",
 		"default": "1"
 	},
 	{
