@@ -3405,8 +3405,8 @@ and eval_expr ctx e =
 		let rtrap = alloc_tmp ctx HDyn in
 		op ctx (OTrap (rtrap,-1)); (* loop *)
 		ctx.m.mtrys <- ctx.m.mtrys + 1;
-		(* no OCatch catches everything *)
-		if compare_version ctx.hl_ver "1.16.0" >= 0 && not (List.exists (fun (v,_) -> Meta.has Meta.ExceptionTypeCheck v.v_meta) catches) then begin
+		let has_wildcard = List.exists (fun (v,_) -> Meta.has Meta.ExceptionTypeCheck v.v_meta) catches in
+		if compare_version ctx.hl_ver "1.16.0" >= 0 && not has_wildcard then begin
 			let catched_types = ref [] in
 			let rec find_meta e =
 				(match e.eexpr with
