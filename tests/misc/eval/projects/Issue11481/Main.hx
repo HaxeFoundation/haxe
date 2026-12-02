@@ -3,5 +3,4 @@ function main() {
 	pack.OldEnumAbstract.f1();
 
 	trace(pack.OldClass);
-	trace(pack.OldEnumAbstract.SSL_TRANSPORT_STREAM);
 }

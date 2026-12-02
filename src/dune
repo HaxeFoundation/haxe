@@ -18,12 +18,13 @@
 (library
 	(name haxe)
 	(libraries
-		extc extproc extlib_leftovers mbedtls neko objsize pcre2 camlp-streams swflib ziplib
+		extc extproc extlib_leftovers neko objsize pcre2 camlp-streams swflib ziplib
 		json
 		unix ipaddr str bigarray threads dynlink
 		xml-light extlib sha terminal_size
 		luv
 		domainslib saturn thread-local-storage dynamic_gc
+		haxe_ssl
 	)
 	(modules (:standard \ haxe prebuild))
 	(preprocess (per_module
