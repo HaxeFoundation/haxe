@@ -40,6 +40,8 @@ To install the native libraries, use the appropriate system package manager.
     * Note: mbedTLS 4.x is not yet supported; use the 3.x branch.
  * Debian / Ubuntu
     * `sudo apt install libpcre2-dev zlib1g-dev libmbedtls-dev`.
+ * openSUSE
+    * `sudo zypper install pcre2-devel zlib-devel mbedtls-3-devel` (Tumbleweed) or `mbedtls-devel` (Leap 16).
  * Windows (Cygwin)
     * Run the Cygwin [setup-x86_64.exe](https://cygwin.com/install.html) against the Cygwin installation directory. Install `make`, `git`, `zlib-devel`, `libpcre2-devel`, `mingw64-x86_64-gcc-core`, `mingw64-x86_64-zlib`, and `mingw64-x86_64-pcre2`. You may need to select "Not Installed" in the dropdown list to see the packages. Copy `zlib1.dll` and `libpcre2-8-0.dll` from `path/to/cygwin/usr/x86_64-w64-mingw32/sys-root/mingw/bin` to the checked out Haxe source directory.
     * Install Neko by either
