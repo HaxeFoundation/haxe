@@ -1,0 +1,6 @@
+(library
+	(name haxe_ssl)
+	(virtual_modules haxe_ssl)
+	(default_implementation haxe_ssl_mbedtls)
+	(wrapped false)
+)
