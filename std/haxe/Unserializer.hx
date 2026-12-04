@@ -228,15 +228,19 @@ class Unserializer {
 	}
 
 	function unserializeEnum<T>(edecl:Enum<T>, tag:String) {
+		return Type.createEnum(edecl, tag, unserializeEnumArgs());
+	}
+
+	function unserializeEnumArgs():Null<Array<Dynamic>> {
 		if (get(pos++) != ":".code)
 			throw "Invalid enum format";
 		var nargs = readDigits();
 		if (nargs == 0)
-			return Type.createEnum(edecl, tag);
+			return null;
 		var args = new Array();
 		while (nargs-- > 0)
 			args.push(unserialize());
-		return Type.createEnum(edecl, tag, args);
+		return args;
 	}
 
 	/**
@@ -277,7 +281,7 @@ class Unserializer {
 				return readFloat();
 			case "y".code:
 				var len = readDigits();
-				if (get(pos++) != ":".code || length - pos < len)
+				if (get(pos++) != ":".code || len < 0 || length - pos < len)
 					throw "Invalid string length";
 				var s = buf.fastSubstr(pos, len);
 				pos += len;
@@ -306,6 +310,8 @@ class Unserializer {
 					if (c == "u".code) {
 						pos++;
 						var n = readDigits();
+						if (n < 1)
+							throw "Invalid array null count";
 						a[a.length + n - 1] = null;
 					} else
 						a.push(unserialize());
@@ -354,12 +360,10 @@ class Unserializer {
 				var edecl = resolver.resolveEnum(name);
 				if (edecl == null)
 					throw "Enum not found " + name;
-				pos++; /* skip ':' */
+				if (get(pos++) != ":".code)
+					throw "Invalid enum format";
 				var index = readDigits();
-				var tag = Type.getEnumConstructs(edecl)[index];
-				if (tag == null)
-					throw "Unknown enum index " + name + "@" + index;
-				var e = unserializeEnum(edecl, tag);
+				var e = Type.createEnumIndex(edecl, index, unserializeEnumArgs());
 				cache.push(e);
 				return e;
 			case "l".code:
@@ -417,8 +421,12 @@ class Unserializer {
 			case "s".code:
 				var len = readDigits();
 				var buf = buf;
-				if (get(pos++) != ":".code || length - pos < len)
+				if (get(pos++) != ":".code || len < 0 || length - pos < len)
 					throw "Invalid bytes length";
+				var end = pos + len;
+				// skip base64 padding, which the php target used to emit
+				while (len > 0 && get(pos + len - 1) == "=".code)
+					len--;
 				#if neko
 				var bytes = haxe.io.Bytes.ofData(base_decode(untyped buf.fastSubstr(pos, len).__s, untyped BASE64.__s));
 				#elseif php
@@ -455,7 +463,7 @@ class Unserializer {
 					}
 				}
 				#end
-				pos += len;
+				pos = end;
 				cache.push(bytes);
 				return bytes;
 			case "C".code:

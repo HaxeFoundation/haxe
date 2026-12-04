@@ -97,6 +97,8 @@ class TestType extends unit.Test {
 		eq(e, EA);
 		eq(Type.createEnumIndex(EnumFlagTest, 1, []), EB);
 		eq(Type.createEnumIndex(EnumFlagTest, 2, null), EC);
+		exc(() -> Type.createEnumIndex(E, 99));
+		exc(() -> Type.createEnumIndex(E, -1));
 
 		// getInstanceFields
 		var fields = Type.getInstanceFields(C);

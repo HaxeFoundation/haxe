@@ -3135,6 +3135,8 @@ module StdType = struct
 		let index = decode_int index in
 		match e with
 		| VPrototype {pkind = PEnum names} ->
+			if index < 0 || index >= List.length names then
+				exc_string (Printf.sprintf "%i is not a valid enum constructor index" index);
 			begin try
 				create_enum e (hash (fst (List.nth names index))) params
 			with Not_found ->
