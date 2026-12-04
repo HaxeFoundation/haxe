@@ -419,6 +419,10 @@ class Unserializer {
 				var buf = buf;
 				if (get(pos++) != ":".code || length - pos < len)
 					throw "Invalid bytes length";
+				var end = pos + len;
+				// skip base64 padding, which the php target used to emit
+				while (len > 0 && get(pos + len - 1) == "=".code)
+					len--;
 				#if neko
 				var bytes = haxe.io.Bytes.ofData(base_decode(untyped buf.fastSubstr(pos, len).__s, untyped BASE64.__s));
 				#elseif php
@@ -455,7 +459,7 @@ class Unserializer {
 					}
 				}
 				#end
-				pos += len;
+				pos = end;
 				cache.push(bytes);
 				return bytes;
 			case "C".code:

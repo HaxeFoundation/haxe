@@ -233,6 +233,16 @@ class TestSerialize extends Test {
 			if (i != byte)
 				break;
 		}
+
+		// no base64 padding
+		eq("s2:QQ", Serializer.run(haxe.io.Bytes.ofString("A")));
+		eq("s3:QUI", Serializer.run(haxe.io.Bytes.ofString("AB")));
+
+		// padded data, as emitted by older php versions
+		var u = new Unserializer("s4:QQ==s4:QUI=i5");
+		eq("A", (u.unserialize() : haxe.io.Bytes).toString());
+		eq("AB", (u.unserialize() : haxe.io.Bytes).toString());
+		eq(5, u.unserialize());
 	}
 
 	function doTestReset()
