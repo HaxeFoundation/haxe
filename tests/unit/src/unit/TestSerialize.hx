@@ -210,6 +210,10 @@ class TestSerialize extends Test {
 		eq(id(SimpleEnum.SE_C), SimpleEnum.SE_C);
 		eq(id(SimpleEnum.SE_D), SimpleEnum.SE_D);
 		t(id(SimpleEnum.SE_A) == SimpleEnum.SE_A);
+
+		var name = Type.getEnumName(SimpleEnum);
+		exc(() -> Unserializer.run('jy${name.length}:$name:99:0'));
+		exc(() -> Unserializer.run('jy${name.length}:$name:-1:0'));
 	}
 
 	function doTestCollection(a:Array<Dynamic>) {

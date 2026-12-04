@@ -228,15 +228,19 @@ class Unserializer {
 	}
 
 	function unserializeEnum<T>(edecl:Enum<T>, tag:String) {
+		return Type.createEnum(edecl, tag, unserializeEnumArgs());
+	}
+
+	function unserializeEnumArgs():Null<Array<Dynamic>> {
 		if (get(pos++) != ":".code)
 			throw "Invalid enum format";
 		var nargs = readDigits();
 		if (nargs == 0)
-			return Type.createEnum(edecl, tag);
+			return null;
 		var args = new Array();
 		while (nargs-- > 0)
 			args.push(unserialize());
-		return Type.createEnum(edecl, tag, args);
+		return args;
 	}
 
 	/**
@@ -356,10 +360,7 @@ class Unserializer {
 					throw "Enum not found " + name;
 				pos++; /* skip ':' */
 				var index = readDigits();
-				var tag = Type.getEnumConstructs(edecl)[index];
-				if (tag == null)
-					throw "Unknown enum index " + name + "@" + index;
-				var e = unserializeEnum(edecl, tag);
+				var e = Type.createEnumIndex(edecl, index, unserializeEnumArgs());
 				cache.push(e);
 				return e;
 			case "l".code:
