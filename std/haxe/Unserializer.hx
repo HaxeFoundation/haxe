@@ -281,7 +281,7 @@ class Unserializer {
 				return readFloat();
 			case "y".code:
 				var len = readDigits();
-				if (get(pos++) != ":".code || length - pos < len)
+				if (get(pos++) != ":".code || len < 0 || length - pos < len)
 					throw "Invalid string length";
 				var s = buf.fastSubstr(pos, len);
 				pos += len;
@@ -310,6 +310,8 @@ class Unserializer {
 					if (c == "u".code) {
 						pos++;
 						var n = readDigits();
+						if (n < 1)
+							throw "Invalid array null count";
 						a[a.length + n - 1] = null;
 					} else
 						a.push(unserialize());
@@ -358,7 +360,8 @@ class Unserializer {
 				var edecl = resolver.resolveEnum(name);
 				if (edecl == null)
 					throw "Enum not found " + name;
-				pos++; /* skip ':' */
+				if (get(pos++) != ":".code)
+					throw "Invalid enum format";
 				var index = readDigits();
 				var e = Type.createEnumIndex(edecl, index, unserializeEnumArgs());
 				cache.push(e);
@@ -418,7 +421,7 @@ class Unserializer {
 			case "s".code:
 				var len = readDigits();
 				var buf = buf;
-				if (get(pos++) != ":".code || length - pos < len)
+				if (get(pos++) != ":".code || len < 0 || length - pos < len)
 					throw "Invalid bytes length";
 				var end = pos + len;
 				// skip base64 padding, which the php target used to emit

@@ -168,6 +168,7 @@ class TestSerialize extends Test {
 		doTestBytes(b);
 		doTestBytesCrossPlatform();
 		doTestReset();
+		doTestInvalidData();
 
 		// recursivity
 		c.ref = c;
@@ -210,10 +211,6 @@ class TestSerialize extends Test {
 		eq(id(SimpleEnum.SE_C), SimpleEnum.SE_C);
 		eq(id(SimpleEnum.SE_D), SimpleEnum.SE_D);
 		t(id(SimpleEnum.SE_A) == SimpleEnum.SE_A);
-
-		var name = Type.getEnumName(SimpleEnum);
-		exc(() -> Unserializer.run('jy${name.length}:$name:99:0'));
-		exc(() -> Unserializer.run('jy${name.length}:$name:-1:0'));
 	}
 
 	function doTestCollection(a:Array<Dynamic>) {
@@ -267,6 +264,20 @@ class TestSerialize extends Test {
 		eq("A", (u.unserialize() : haxe.io.Bytes).toString());
 		eq("AB", (u.unserialize() : haxe.io.Bytes).toString());
 		eq(5, u.unserialize());
+	}
+
+	function doTestInvalidData() {
+		exc(() -> Unserializer.run("y-5:abc"));
+		exc(() -> Unserializer.run("s-5:QQ"));
+		exc(() -> Unserializer.run("au0h"));
+		exc(() -> Unserializer.run("au-3h"));
+		var name = Type.getEnumName(SimpleEnum);
+		exc(() -> Unserializer.run('jy${name.length}:$name:99:0'));
+		exc(() -> Unserializer.run('jy${name.length}:$name:-1:0'));
+		exc(() -> Unserializer.run('jy${name.length}:${name}0:0'));
+		var a:Array<Dynamic> = Unserializer.run("au1h");
+		eq(1, a.length);
+		eq(null, a[0]);
 	}
 
 	function doTestReset()
