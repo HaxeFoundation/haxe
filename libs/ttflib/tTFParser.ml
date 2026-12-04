@@ -396,8 +396,14 @@ let parse_glyf_table maxp loca cmap hmtx ctx =
 					let arg2 = rd16 ch in
 					arg1,arg2
 				end else begin
-					let arg1 = read_byte ch in
-					let arg2 = read_byte ch in
+					(* With ARGS_ARE_XY_VALUES the byte arguments are signed offsets
+					   (int8); otherwise they are unsigned point indices. *)
+					let rd8 () =
+						let b = read_byte ch in
+						if flags land 2 <> 0 && b > 127 then b - 256 else b
+					in
+					let arg1 = rd8 () in
+					let arg2 = rd8 () in
 					arg1,arg2
 				end in
 				let fmt214 i = (float_of_int i) /. (float_of_int 0x4000) in
