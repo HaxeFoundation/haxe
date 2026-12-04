@@ -159,7 +159,19 @@ let build_paths relative mo g =
 				new_contour := false;
 				add 0 p.x p.y 0.0 0.0;
 			end;
-			left := p :: !left
+			left := p :: !left;
+			if is_end && not is_on then begin
+				(* The contour has no on-curve point at all (common for round
+				   glyphs such as "O" and "."). Start it at the implied on-curve
+				   point between its last and first points, and close it there. *)
+				(match List.rev !left with
+				| first :: _ :: _ as pl ->
+					let mid = { x = (p.x +. first.x) /. 2.0; y = (p.y +. first.y) /. 2.0 } in
+					add 0 mid.x mid.y 0.0 0.0;
+					flush (pl @ [mid])
+				| _ -> ());
+				left := []
+			end
 		end else if is_on || is_end then begin
 			right := p :: !right;
 			if is_on then begin
