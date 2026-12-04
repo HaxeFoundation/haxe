@@ -135,6 +135,26 @@ class TestSerialize extends Test {
 		}
 		f(nothing);
 
+		// ObjectMap key reached again while being serialized as a key
+		var inner = new haxe.ds.ObjectMap<Dynamic, Int>();
+		var key = {inner: inner};
+		inner.set(key, 1);
+		var outer = new haxe.ds.ObjectMap<Dynamic, Int>();
+		outer.set(key, 2);
+		var s = new Serializer();
+		s.useCache = true;
+		s.serialize(outer);
+		var outer2:haxe.ds.ObjectMap<Dynamic, Int> = Unserializer.run(s.toString());
+		eq(1, Lambda.count(outer2));
+		for (k in outer2.keys()) {
+			eq(2, outer2.get(k));
+			var inner2:haxe.ds.ObjectMap<Dynamic, Int> = k.inner;
+			eq(1, inner2.get(k));
+		}
+		eq(2, outer.get(key));
+		eq(1, inner.get(key));
+		eq(1, Reflect.fields(key).length);
+
 		// bytes
 		doTestBytes(haxe.io.Bytes.alloc(0));
 		doTestBytes(haxe.io.Bytes.ofString("A"));
