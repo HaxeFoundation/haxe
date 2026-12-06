@@ -91,7 +91,7 @@ let adv_args_descriptions = [
 	("Compilation Server",    ["--server-listen"],     ["--wait"],         Arg.Unit ignore, "[[host:]port]|stdio]","wait on the given port (or use standard i/o) for commands to run");
 	("Compilation Server",    ["--server-connect"],    [],                 Arg.Unit ignore, "[host:]port]",       "connect to the given port and wait for commands to run");
 	("Compilation Server",    ["--connect"],           [],                 Arg.Unit ignore, "<[host:]port>",      "connect on the given port and run commands there");
-	("Compilation",           ["-C";"--cwd"],          [],                 Arg.Unit ignore, "<directory>",        "set current working directory");
+	("Compilation",           ["-C";"--cwd"],          [],                 Arg.Unit ignore, "<directory>",        "set the current compilation's working directory");
 	("Compilation",           ["--haxelib-global"],    [],                 Arg.Unit ignore, "",                   "pass --global argument to haxelib");
 	("Compilation",           ["-w"],                  [],                 Arg.Unit ignore, "<warning list>",     "enable or disable specific warnings");
 ]
