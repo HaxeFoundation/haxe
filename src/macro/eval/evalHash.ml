@@ -182,14 +182,6 @@ let key_sys_net_Lock = hash "sys.thread.Lock"
 let key_sys_net_Tls = hash "sys.thread.Tls"
 let key_sys_net_Deque = hash "sys.thread.Deque"
 let key_sys_thread_EventLoop = hash "sys.thread.EventLoop"
-
-let key_mbedtls_Config = hash "mbedtls.Config"
-let key_mbedtls_CtrDrbg = hash "mbedtls.CtrDrbg"
-let key_mbedtls_Entropy = hash "mbedtls.Entropy"
-let key_mbedtls_PkContext = hash "mbedtls.PkContext"
-let key_mbedtls_Ssl = hash "mbedtls.Ssl"
-let key_mbedtls_X509Crt = hash "mbedtls.X509Crt"
-
 let key_eval_luv_Result = hash "eval.luv.Result"
 let key_eval_luv_LuvException = hash "eval.luv.LuvException"
 let key_eval_luv_ReceiveHandle = hash "eval.luv.ReceiveHandle"
@@ -250,3 +242,7 @@ let key_haxe_atomic_AtomicInt = hash "haxe.atomic.AtomicInt"
 let key_haxe_atomic_AtomicObject = hash "haxe.atomic.AtomicObject"
 
 let key_eval_integers_Int64 = hash "eval.integers._Int64.Int64_Impl_" (* TODO: wonky... *)
+let key_sys_ssl_Certificate = hash "sys.ssl.Certificate"
+let key_sys_ssl_Key = hash "sys.ssl.Key"
+let key_eval_ssl_Ssl = hash "eval.ssl.Ssl"
+let key_eval_ssl_Config = hash "eval.ssl.Config"

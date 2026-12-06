@@ -2,8 +2,6 @@ package sys.ssl;
 
 import haxe.io.Bytes;
 import eval.vm.NativeSocket;
-import mbedtls.Config;
-import mbedtls.Ssl;
 
 private class SocketInput extends haxe.io.Input {
 	@:allow(sys.ssl.Socket) private var socket:Socket;
@@ -87,8 +85,8 @@ class Socket extends sys.net.Socket {
 
 	public static var DEFAULT_CA:Null<Certificate>;
 
-	private var conf:Config;
-	private var ssl:Ssl;
+	private var conf:eval.ssl.Config;
+	private var ssl:eval.ssl.Ssl;
 
 	public var verifyCert:Null<Bool>;
 
@@ -111,14 +109,13 @@ class Socket extends sys.net.Socket {
 
 	public override function connect(host:sys.net.Host, port:Int):Void {
 		conf = buildConfig(false);
-		ssl = new Ssl();
-		ssl.setup(conf);
-		Mbedtls.setSocket(ssl, socket);
+		ssl = new eval.ssl.Ssl(conf);
+		ssl.setSocket(socket);
 		handshakeDone = false;
 		if (hostname == null)
 			hostname = host.host;
 		if (hostname != null)
-			ssl.set_hostname(hostname);
+			ssl.setHostname(hostname);
 		socket.connect(host.ip, port);
 		if (isBlocking)
 			handshake();
@@ -126,13 +123,11 @@ class Socket extends sys.net.Socket {
 
 	public function handshake():Void {
 		if (!handshakeDone) {
-			var r = ssl.handshake();
-			if (r == 0)
+			if (ssl.handshake()) {
 				handshakeDone = true;
-			else if (r == -1)
+			} else {
 				throw haxe.io.Error.Blocked;
-			else
-				throw mbedtls.Error.strerror(r);
+			}
 		}
 	}
 
@@ -166,9 +161,8 @@ class Socket extends sys.net.Socket {
 
 	public override function accept():Socket {
 		var c = socket.accept();
-		var cssl = new Ssl();
-		cssl.setup(conf);
-		Mbedtls.setSocket(cssl, c);
+		var cssl = new eval.ssl.Ssl(conf);
+		cssl.setSocket(c);
 
 		var s = Type.createEmptyInstance(sys.ssl.Socket);
 		s.socket = c;
@@ -185,22 +179,19 @@ class Socket extends sys.net.Socket {
 	}
 
 	public function peerCertificate():Certificate {
-		return @:privateAccess new Certificate(ssl.get_peer_cert());
+		return ssl.getPeerCertificate();
 	}
 
 	public function setCertificate(cert:Certificate, key:Key):Void {
 		throw new haxe.exceptions.NotImplementedException();
 	}
 
-	private function buildConfig(server:Bool):Config {
-		var conf = new Config();
-		conf.defaults(server ? SSL_IS_SERVER : SSL_IS_CLIENT, SSL_TRANSPORT_STREAM, SSL_PRESET_DEFAULT);
-		conf.rng(Mbedtls.getDefaultCtrDrbg());
-
+	private function buildConfig(server:Bool):eval.ssl.Config {
+		var conf = new eval.ssl.Config(server);
+		conf.setVerifyMode(if (verifyCert) Required else if (verifyCert == null) Optional else None);
 		if (caCert != null) {
-			conf.ca_chain(@:privateAccess caCert.getNative());
+			conf.setCa(caCert);
 		}
-		conf.authmode(if (verifyCert) SSL_VERIFY_REQUIRED else if (verifyCert == null) SSL_VERIFY_OPTIONAL else SSL_VERIFY_NONE);
 		return conf;
 	}
 }
