@@ -3026,10 +3026,11 @@ and eval_expr ctx e =
 		tmp
 	| TUnop (Neg,_,v) ->
 		let t = to_type ctx e.etype in
-		let tmp = alloc_tmp ctx t in
-		let r = eval_to ctx v t in
+		let nt = (match t with HDyn -> HF64 | _ -> t) in
+		let tmp = alloc_tmp ctx nt in
+		let r = eval_to ctx v nt in
 		op ctx (ONeg (tmp,r));
-		tmp
+		cast_to ctx tmp t e.epos
 	| TUnop (Spread,_,_) ->
 		die ~p:e.epos "Unexpected spread operator" __LOC__
 	| TUnop (NegBits,_,v) ->
