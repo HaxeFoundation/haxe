@@ -90,11 +90,13 @@ let gen_function ctx tcpp_class is_static func =
     let callable_name = Printf.sprintf "__%s%s" tcpp_class.tcl_name func.tcf_name in
     let signature     = func_to_callable_string "::hx::Callable" func in
     if is_static then
+      (* Made once, on first use, as a function-local static (thread safe since C++11): an __init__ may use it before any __boot. *)
       Printf.sprintf
-        "%s %s::%s_dyn() { return _hx_alloc%s; }\n\n"
+        "%s %s::%s_dyn() {\n\tstatic %s _hx_callable = new (::hx::NewObjectType::NewObjConst) %s();\n\treturn _hx_callable;\n}\n\n"
         signature
         tcpp_class.tcl_name
         func.tcf_name
+        signature
         callable_name |> output
     else
       Printf.sprintf
@@ -123,17 +125,7 @@ let gen_function_closures ctx tcpp_class is_static func =
     else
       Printf.sprintf "%s__this->%s(%s);\n" prefix func.tcf_name args_pass |> output;
 
-    write_callable_trailer captures output;
-
-    if is_static then
-      let signature = func_to_callable_string "::hx::Callable" func in
-      Printf.sprintf "%s _hx_alloc%s;\n\n" signature callable_name |> output
-
-let gen_static_closure_alloc ctx tcpp_class func =
-  if (not func.tcf_is_virtual || not func.tcf_is_overriding) && func.tcf_is_reflective then
-    let output = ctx.ctx_output in
-    let callable_name = Printf.sprintf "__%s%s" tcpp_class.tcl_name func.tcf_name in
-    Printf.sprintf "_hx_alloc%s = new (::hx::NewObjectType::NewObjConst) %s();\n\n" callable_name callable_name |> output
+    write_callable_trailer captures output
 
 let gen_dynamic_function ctx tcpp_class is_static func =
   let output          = ctx.ctx_output in
@@ -185,10 +177,6 @@ let gen_boot_field ctx output_cpp tcpp_class =
     (match tcpp_class.tcl_rtti with
     | Some expr -> gen_cpp_init ctx dot_name "boot" "__mClass->__rtti__ = " expr
     | None -> ());
-
-    (* Allocating static function lambdas must be done first *)
-    (* Init functionality might depend on these being assigned *)
-    List.iter (gen_static_closure_alloc ctx tcpp_class) tcpp_class.tcl_static_functions;
 
     List.iter (gen_var_init ctx tcpp_class.tcl_class) tcpp_class.tcl_static_variables;
     List.iter (gen_dynamic_function_init ctx) tcpp_class.tcl_static_dynamic_functions;
