@@ -497,7 +497,15 @@ CAMLprim value ml_mbedtls_ssl_get_peer_cert(value ssl) {
 
 CAMLprim value ml_mbedtls_ssl_handshake(value ssl) {
 	CAMLparam1(ssl);
-	CAMLreturn(Val_int(mbedtls_ssl_handshake(SslContext_val(ssl))));
+	int r = mbedtls_ssl_handshake(SslContext_val(ssl));
+	if (r == 0) {
+		CAMLreturn(Val_true);
+	} else if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+		CAMLreturn(Val_false);
+	}
+	char buf[128] = {0};
+	mbedtls_strerror(r, buf, sizeof(buf));
+	caml_raise_with_string(*caml_named_value("haxe_ssl_openssl_error"), buf);
 }
 
 CAMLprim value ml_mbedtls_ssl_read(value ssl, value buf, value pos, value len) {

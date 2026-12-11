@@ -1,0 +1,7 @@
+(library
+	(name haxe_ssl)
+	(virtual_modules haxe_ssl)
+	(default_implementation haxe_ssl_openssl)
+	(wrapped false)
+	(libraries unix)
+)

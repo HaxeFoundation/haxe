@@ -29,8 +29,6 @@ $CygRoot = "$OpamRepo\.cygwin\root"
 $WinSysPath = "$env:SystemRoot\System32"
 $Neko = Cmd-Path "neko"
 $RegPath = "HKCU:\Environment"
-$MbedVer = "2.16.3"
-$MbedTLS = "https://github.com/Simn/mingw64-mbedtls/releases/download/$MbedVer/mingw64-x86_64-mbedtls-$MbedVer-1.tar.xz"
 
 function Install-Init {
 
@@ -61,12 +59,6 @@ function Install-Opam {
 
 function Install-Haxe-Deps {
 	Invoke-Expression "opam install . --deps-only --confirm-level=yes"
-
-	# install mbedtls mingw package
-	$tmpFile = "./mbed.tgz"
-	Invoke-Expression "curl $MbedTLS -o $tmpFile"
-	Invoke-Expression "tar -C / -xvf $tmpFile"
-	Remove-Item "$tmpFile"
 
 	# install lsp server
 	Invoke-Expression "opam install ocaml-lsp-server --confirm-level=yes"
