@@ -77,6 +77,13 @@ let add_meta_exception_type_check e =
 	mk (TMeta((Meta.ExceptionTypeCheck,[],e.epos),e)) e.etype e.epos
 
 (**
+	Flags the catch var of a wildcard catch.
+*)
+let add_meta_wildcard_catch v =
+	if not (Meta.has Meta.ExceptionTypeCheck v.v_meta) then
+		v.v_meta <- (Meta.ExceptionTypeCheck,[],v.v_pos) :: v.v_meta
+
+(**
 	Generate `Std.isOfType(e, t)`
 *)
 let std_is ctx e t p =
@@ -262,8 +269,10 @@ let catches_to_ifs ctx catches t p =
 					if is_haxe_exception current_t then
 						let condition =
 							(* catch(e:haxe.Exception) is a wildcard catch *)
-							if fast_eq (haxe_exception_type ctx) current_t then
-								add_meta_exception_type_check (mk (TConst (TBool true)) ctx.basic.tbool v.v_pos)
+							if fast_eq (haxe_exception_type ctx) current_t then begin
+								add_meta_wildcard_catch catch_var;
+								mk (TConst (TBool true)) ctx.basic.tbool v.v_pos
+							end
 							else
 								std_is ctx (catch#get_haxe_exception v.v_pos) v.v_type v.v_pos
 						in
@@ -283,6 +292,7 @@ let catches_to_ifs ctx catches t p =
 						begin
 							set_needs_exception_stack catch_var;
 							(* this is a wildcard catch *)
+							add_meta_wildcard_catch catch_var;
 							let condition = mk (TConst (TBool true)) ctx.basic.tbool v.v_pos in
 							let body =
 								mk (TBlock [
@@ -305,6 +315,7 @@ let catches_to_ifs ctx catches t p =
 						begin
 							set_needs_exception_stack catch_var;
 							(* this is a wildcard catch *)
+							add_meta_wildcard_catch catch_var;
 							let condition = mk (TConst (TBool true)) ctx.basic.tbool v.v_pos in
 							let body =
 								mk (TBlock [
