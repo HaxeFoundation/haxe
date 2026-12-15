@@ -26,7 +26,7 @@ let rec make_static_call ctx c cf a pl args t p =
 	end else
 		CallUnification.make_static_call_better ctx c cf pl args t p
 
-and do_check_cast ctx uctx tleft eright p =
+and do_check_cast ?(do_cast=true) ctx uctx tleft eright p =
 	let recurse cf f =
 		(*
 			Without this special check for macro @:from methods we will always get "Recursive implicit cast" error
@@ -45,7 +45,9 @@ and do_check_cast ctx uctx tleft eright p =
 		rec_stack_loop cast_stack cf f ()
 	in
 	let make (a,tl,(tcf,cf)) =
-		if (Meta.has Meta.MultiType cf.cf_meta) then
+		if not do_cast then
+			eright
+		else if (Meta.has Meta.MultiType cf.cf_meta) then
 			mk_cast eright tleft p
 		else match a.a_impl with
 			| Some c -> recurse cf (fun () ->
@@ -95,7 +97,7 @@ and do_check_cast ctx uctx tleft eright p =
 					let map = apply_params c.cl_params tl in
 					let monos = Monomorph.spawn_constrained_monos map cf.cf_params in
 					unify_raise_custom native_unification_context eright.etype (map (apply_params cf.cf_params monos cf.cf_type)) p;
-					if has_mono tright then raise_typing_error ("Cannot use this function as a functional interface because it has unknown types: " ^ (s_type (print_context()) tright)) p;
+					if do_cast && has_mono tright then raise_typing_error ("Cannot use this function as a functional interface because it has unknown types: " ^ (s_type (print_context()) tright)) p;
 					(* Wrap the function expression in a TCast to the SAM type so
 					   the SAM TInst lives in the typed AST. Without this the
 					   genjvm AST scan can't see SAM conversions in argument
@@ -110,16 +112,19 @@ and do_check_cast ctx uctx tleft eright p =
 		loop [] tleft eright.etype
 	end
 
-and cast_or_unify_raise ctx ?(uctx=None) tleft eright p =
+and cast_or_unify_raise' ?(do_cast=true) ctx ?(uctx=None) tleft eright p =
 	let uctx = match uctx with
 		| None -> default_unification_context ()
 		| Some uctx -> uctx
 	in
 	try
-		do_check_cast ctx uctx tleft eright p
+		do_check_cast ~do_cast ctx uctx tleft eright p
 	with Not_found ->
 		unify_raise_custom uctx eright.etype tleft p;
 		eright
+
+and cast_or_unify_raise ctx ?(uctx=None) tleft eright p =
+	cast_or_unify_raise' ~do_cast:true ctx ~uctx tleft eright p
 
 and cast_or_unify ctx tleft eright p =
 	try
@@ -131,13 +136,16 @@ and cast_or_unify ctx tleft eright p =
 let prepare_array_access_field ctx a pl cf p =
 	let monos = List.map (fun _ -> spawn_monomorph ctx p) cf.cf_params in
 	let map t = apply_params a.a_params pl (apply_params cf.cf_params monos t) in
-	let check_constraints () =
-		List.iter2 (fun m ttp -> match get_constraints ttp with
-			| [] ->
-				()
-			| constr ->
-				List.iter (fun tc -> match follow m with TMono _ -> raise (Unify_error []) | _ -> Type.unify m (map tc) ) constr
-		) monos cf.cf_params;
+	let check_constraints ?(only_known=false) () =
+		List.iter2 (fun m ttp ->
+			List.iter (fun tc ->
+				let tc = map tc in
+				if not only_known || not (has_mono m || has_mono tc) then
+					match follow m with
+					| TMono _ -> raise (Unify_error [])
+					| _ -> Type.unify m tc
+			) (get_constraints ttp)
+		) monos cf.cf_params
 	in
 	let get_ta() =
 		let ta = apply_params a.a_params pl a.a_this in
@@ -164,28 +172,7 @@ let find_array_read_access_raise ctx a pl e1 p =
 				end
 			| _ -> loop cfl
 	in
-	loop a.a_array
-
-let find_array_write_access_raise ctx a pl e1 e2  p =
-	let rec loop cfl =
-		match cfl with
-		| [] -> raise Not_found
-		| cf :: cfl ->
-			let map,check_constraints,get_ta = prepare_array_access_field ctx a pl cf p in
-			match follow (map cf.cf_type) with
-			| TFun((_,_,tab) :: (_,_,ta1) :: (_,_,ta2) :: args,r) as tf when is_empty_or_pos_infos args ->
-				begin try
-					Type.unify tab (get_ta());
-					let e1 = cast_or_unify_raise ctx ta1 e1 p in
-					let e2 = cast_or_unify_raise ctx ta2 e2 p in
-					check_constraints();
-					cf,tf,r,e1,e2
-				with Unify_error _ | Error { err_message = Unify _ } ->
-					loop cfl
-				end
-			| _ -> loop cfl
-	in
-	loop a.a_array
+	loop a.a_array_read
 
 let find_array_read_access ctx a tl e1 p =
 	try
@@ -194,12 +181,63 @@ let find_array_read_access ctx a tl e1 p =
 		let s_type = s_type (print_context()) in
 		raise_typing_error (Printf.sprintf "No @:arrayAccess function for %s accepts argument of %s" (s_type (TAbstract(a,tl))) (s_type e1.etype)) p
 
-let find_array_write_access ctx a tl e1 e2 p =
-	try
-		find_array_write_access_raise ctx a tl e1 e2 p
-	with Not_found ->
-		let s_type = s_type (print_context()) in
-		raise_typing_error (Printf.sprintf "No @:arrayAccess function for %s accepts arguments of %s and %s" (s_type (TAbstract(a,tl))) (s_type e1.etype) (s_type e2.etype)) p
+module ArrayWrite = struct
+	let prepare ctx a pl cf p =
+		let map,check_constraints,get_ta = prepare_array_access_field ctx a pl cf p in
+		match follow (map cf.cf_type) with
+		| TFun((_,_,tab) :: (_,_,ta1) :: (_,_,ta2) :: args,r) as tf when is_empty_or_pos_infos args ->
+			Type.unify tab (get_ta());
+			tf,ta1,ta2,r,check_constraints
+		| _ ->
+			raise Not_found
+
+	let get_list_from_key ctx a pl e1 p =
+		let restore = monomorph_transaction ctx in
+		ExtList.List.filter_map (fun cf ->
+			let res = try
+				let _,ta1,ta2,_,check_constraints = prepare ctx a pl cf p in
+				ignore(cast_or_unify_raise' ~do_cast:false ctx ta1 e1 p);
+				check_constraints ~only_known:true ();
+				Some (cf, Type.duplicate ta2)
+			with Not_found | Unify_error _ | Error { err_message = Unify _ } ->
+				None
+			in
+			restore();
+			res
+		) a.a_array_write
+
+	let find_in_list_raise ctx a pl e1 e2 p cfl =
+		let rec loop = function
+			| [] ->
+				raise Not_found
+			| cf :: cfl ->
+				try
+					let tf,ta1,ta2,r,check_constraints = prepare ctx a pl cf p in
+					let e1 = cast_or_unify_raise ctx ta1 e1 p in
+					let e2 = cast_or_unify_raise ctx ta2 e2 p in
+					check_constraints();
+					cf,tf,r,e1,e2
+				with Not_found | Unify_error _ | Error { err_message = Unify _ } ->
+					loop cfl
+		in
+		loop cfl
+
+	let catch_write_exception a tl t1 t2 p f =
+		try
+			f ()
+		with Not_found ->
+			let s_type = s_type (print_context()) in
+			raise_typing_error (Printf.sprintf "No @:arrayAccess function for %s accepts arguments of %s and %s" (s_type (TAbstract(a,tl))) (s_type t1) (s_type t2)) p
+
+	let filter_by_value ctx a tl e1 e2 p candidates =
+		catch_write_exception a tl e1.etype e2.etype p (fun () -> find_in_list_raise ctx a tl e1 e2 p (List.map fst candidates))
+
+	let find_array_write_access_raise ctx a tl e1 e2 p =
+		find_in_list_raise ctx a tl e1 e2 p a.a_array_write
+
+	let find_array_write_access ctx a tl e1 e2 p =
+		catch_write_exception a tl e1.etype e2.etype p (fun () -> find_array_write_access_raise ctx a tl e1 e2 p)
+end
 
 (* TODO: This duplicates pretty much all the code from unifies_to_field. The only reason for that is
    that we want the monos so we can apply them to the type. Surely we can design our data better here... *)
