@@ -147,6 +147,7 @@ let prepare_array_access_field ctx a pl cf p =
 	map,check_constraints,get_ta
 
 let find_array_read_access_raise ctx a pl e1 p =
+	let restore = monomorph_transaction ~types:(e1.etype :: pl) ctx in
 	let rec loop cfl =
 		match cfl with
 		| [] -> raise Not_found
@@ -160,13 +161,17 @@ let find_array_read_access_raise ctx a pl e1 p =
 					check_constraints();
 					cf,tf,r,e1
 				with Unify_error _ | Error { err_message = Unify _ } ->
+					restore();
 					loop cfl
 				end
-			| _ -> loop cfl
+			| _ ->
+				restore();
+				loop cfl
 	in
 	loop a.a_array
 
 let find_array_write_access_raise ctx a pl e1 e2  p =
+	let restore = monomorph_transaction ~types:(e1.etype :: e2.etype :: pl) ctx in
 	let rec loop cfl =
 		match cfl with
 		| [] -> raise Not_found
@@ -181,9 +186,12 @@ let find_array_write_access_raise ctx a pl e1 e2  p =
 					check_constraints();
 					cf,tf,r,e1,e2
 				with Unify_error _ | Error { err_message = Unify _ } ->
+					restore();
 					loop cfl
 				end
-			| _ -> loop cfl
+			| _ ->
+				restore();
+				loop cfl
 	in
 	loop a.a_array
 

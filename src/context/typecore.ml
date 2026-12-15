@@ -394,17 +394,42 @@ let spawn_monomorph' ctx p =
 let spawn_monomorph ctx p =
 	TMono (spawn_monomorph' ctx p)
 
-let monomorph_transaction ctx =
+let monomorph_transaction ?(types=[]) ctx =
 	let current = ctx.e.monomorphs in
-	let known = List.fold_left (fun acc (m,_) -> match m.tm_type with
-		| None -> (m,m.tm_down_constraints) :: acc
-		| Some _ -> acc
-	) [] current in
+	let known = ref [] in
+	let save m = match m.tm_type with
+		| None -> known := (m,m.tm_down_constraints,m.tm_up_constraints,m.tm_modifiers) :: !known
+		| Some _ -> ()
+	in
+	List.iter (fun (m,_) -> save m) current;
+	(* Inferred constructor and method parameters need not be registered in ctx.e. *)
+	let structures = ref [] in
+	let seen = ref [] in
+	let rec visit t =
+		if not (List.memq t !seen) then begin
+			seen := t :: !seen;
+			match t with
+			| TMono ({tm_type = None} as m) ->
+				save m
+			| TLazy {contents = LWait _} ->
+				()
+			| TAnon a when !(a.a_status) = Const ->
+				(* Structural unification can add optional fields to an object literal. *)
+				structures := (a,a.a_fields) :: !structures;
+				TFunctions.iter visit t
+			| _ ->
+				TFunctions.iter visit t
+		end
+	in
+	List.iter visit types;
 	(fun () ->
-		List.iter (fun (m,constr) ->
-			(match m.tm_type with Some _ -> m.tm_type <- None | None -> ());
-			if constr != m.tm_down_constraints then m.tm_down_constraints <- constr;
-		) known;
+		List.iter (fun (m,down,up,modifiers) ->
+			m.tm_type <- None;
+			m.tm_down_constraints <- down;
+			m.tm_up_constraints <- up;
+			m.tm_modifiers <- modifiers
+		) !known;
+		List.iter (fun (a,fields) -> a.a_fields <- fields) !structures;
 		ctx.e.monomorphs <- current
 	)
 
