@@ -1,0 +1,22 @@
+(executable
+ (name discover)
+	(modules discover)
+ (libraries dune-configurator))
+
+(rule
+ (targets flags.sexp libs.sexp)
+	(deps (env_var "STATICLINK"))
+ (action (run ./discover.exe)))
+
+(library
+	(name haxe_ssl_openssl)
+	(implements haxe_ssl)
+	(modules haxe_ssl ssl)
+ (libraries unix)
+ (foreign_stubs
+		(language c)
+		(names ssl digest key certificate)
+		(flags :standard (:include flags.sexp)))
+		(c_library_flags :standard (:include libs.sexp))
+	(private_modules ssl)
+)
