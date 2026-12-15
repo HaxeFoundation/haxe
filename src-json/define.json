@@ -567,6 +567,11 @@
 		"platforms": ["jvm"]
 	},
 	{
+		"name": "LateInline",
+		"define": "late-inline",
+		"doc": "Inline calls to inline functions after typing, at the start of the filters, instead of while typing. Inlining then sees the concrete types of @:generic instances."
+	},
+	{
 		"name": "LoopUnrollMaxCost",
 		"define": "loop-unroll-max-cost",
 		"doc": "Maximum cost (number of expressions * iterations) before loop unrolling is canceled. (default: 250)",
