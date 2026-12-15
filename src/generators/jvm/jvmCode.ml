@@ -483,7 +483,8 @@ class builder pool = object(self)
 
 	method dconst f =
 		let instr,count = match f with
-			| 0.0 -> OpDconst_0,1
+			(* only +0. uses dconst_0, so -0. keeps its sign *)
+			| 0.0 when Int64.bits_of_float f = 0L -> OpDconst_0,1
 			| 1.0 -> OpDconst_1,1
 			| _ ->
 				let offset = pool#add (ConstDouble f) in
@@ -504,7 +505,8 @@ class builder pool = object(self)
 
 	method fconst f =
 		let instr,count = match f with
-			| 0.0 -> OpFconst_0,1
+			(* only +0. uses fconst_0, so -0. keeps its sign *)
+			| 0.0 when Int64.bits_of_float f = 0L -> OpFconst_0,1
 			| 1.0 -> OpFconst_1,1
 			| 2.0 -> OpFconst_2,1
 			| _ ->
