@@ -251,6 +251,11 @@ class Macro {
 				return "setglobal " + getGlobalId(r.matched(1)) + ", " + r.matched(2);
 			});
 
+			// Normalize global IDs in "catch G" (OCatch): G is the global index
+			trimmed = ~/\bcatch (\d+)$/.map(trimmed, function(r) {
+				return "catch " + getGlobalId(r.matched(1));
+			});
+
 			// Normalize integer constant pool references: "int R,@N" → "int R,@I0"
 			// The @N references the integer constant pool, which is unstable across compilations
 			trimmed = ~/\bint (\d+),@(\d+)/.map(trimmed, function(r) {

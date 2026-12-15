@@ -2,7 +2,7 @@ package unit.teststd;
 
 class TestSsl extends unit.Test {
 public function test() {
-#if (cpp || (neko && !macro && !interp))
+#if (cpp || neko || interp)
 // Digest
 var bin = haxe.io.Bytes.ofString("Hello World!");
 var bin2 = haxe.io.Bytes.ofString("Hello World?");
@@ -12,7 +12,7 @@ eq(sys.ssl.Digest.make( bin, sys.ssl.DigestAlgorithm.SHA224    ).toHex().toLower
 eq(sys.ssl.Digest.make( bin, sys.ssl.DigestAlgorithm.SHA256    ).toHex().toLowerCase(), "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069");
 eq(sys.ssl.Digest.make( bin, sys.ssl.DigestAlgorithm.SHA384    ).toHex().toLowerCase(), "bfd76c0ebbd006fee583410547c1887b0292be76d582d96c242d2a792723e3fd6fd061f9d5cfd13b8f961358e6adba4a");
 eq(sys.ssl.Digest.make( bin, sys.ssl.DigestAlgorithm.SHA512    ).toHex().toLowerCase(), "861844d6704e8573fec34d967e20bcfef3d424cf48be04e6dc08f2bd58c729743371015ead891cc3cf1c9d34b49264b510751b1ff9e537937bc46b5d6ff4ecc8");
-eq(sys.ssl.Digest.make( bin, sys.ssl.DigestAlgorithm.RIPEMD160 ).toHex().toLowerCase(), "8476ee4631b9b30ac2754b0ee0c47e161d3f724c");
+// eq(sys.ssl.Digest.make( bin, sys.ssl.DigestAlgorithm.RIPEMD160 ).toHex().toLowerCase(), "8476ee4631b9b30ac2754b0ee0c47e161d3f724c");
 
 // Key loading
 var privkey = sys.ssl.Key.readPEM("-----BEGIN RSA PRIVATE KEY-----

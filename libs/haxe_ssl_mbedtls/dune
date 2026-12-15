@@ -1,0 +1,6 @@
+(library
+	(name haxe_ssl_mbedtls)
+	(implements haxe_ssl)
+ (libraries mbedtls)
+	(private_modules rng)
+)

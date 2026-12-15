@@ -32,7 +32,7 @@ jobs:
           set -ex
           sudo apt-get update -qqy
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Use-Pty=0 install -y \
-            opam libpcre2-dev zlib1g-dev libzstd-dev libgtk2.0-dev libmbedtls-dev ninja-build \
+            opam libpcre2-dev zlib1g-dev libzstd-dev libgtk2.0-dev libssl-dev ninja-build \
             cmake gcc-multilib g++-multilib \
             libturbojpeg-dev libvorbis-dev \
             libuv1-dev libreadline-dev

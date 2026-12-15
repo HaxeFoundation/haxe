@@ -140,7 +140,7 @@ type context = {
 	cglobals : (string, ttype) lookup;
 	cstrings : (string, string) lookup;
 	cbytes : (bytes, bytes) lookup;
-	cfloats : (float, float) lookup;
+	cfloats : (int64, float) lookup;
 	cints : (int32, int32) lookup;
 	cnatives : (string * int, (string index * string index * ttype * functable index)) lookup;
 	cfids : (string * path, string * path) lookup;
@@ -526,7 +526,8 @@ let is_overridden ctx c f =
 	Hashtbl.mem ctx.overrides (f.cf_name,c.cl_path)
 
 let alloc_float ctx f =
-	lookup ctx.cfloats f (fun() -> f)
+	(* bits keep 0. and -0. apart *)
+	lookup ctx.cfloats (Int64.bits_of_float f) (fun() -> f)
 
 let alloc_i32 ctx i =
 	lookup ctx.cints i (fun() -> i)
@@ -3026,10 +3027,11 @@ and eval_expr ctx e =
 		tmp
 	| TUnop (Neg,_,v) ->
 		let t = to_type ctx e.etype in
-		let tmp = alloc_tmp ctx t in
-		let r = eval_to ctx v t in
+		let nt = (match t with HDyn -> HF64 | _ -> t) in
+		let tmp = alloc_tmp ctx nt in
+		let r = eval_to ctx v nt in
 		op ctx (ONeg (tmp,r));
-		tmp
+		cast_to ctx tmp t e.epos
 	| TUnop (Spread,_,_) ->
 		die ~p:e.epos "Unexpected spread operator" __LOC__
 	| TUnop (NegBits,_,v) ->
@@ -3405,15 +3407,16 @@ and eval_expr ctx e =
 		let rtrap = alloc_tmp ctx HDyn in
 		op ctx (OTrap (rtrap,-1)); (* loop *)
 		ctx.m.mtrys <- ctx.m.mtrys + 1;
-		if compare_version ctx.hl_ver "1.16.0" >= 0 then begin
+		let has_wildcard = List.exists (fun (v,_) -> Meta.has Meta.ExceptionTypeCheck v.v_meta) catches in
+		if compare_version ctx.hl_ver "1.16.0" >= 0 && not has_wildcard then begin
 			let catched_types = ref [] in
 			let rec find_meta e =
 				(match e.eexpr with
 				(* Std.isOfType(e, t) *)
-				| TMeta ((Meta.ExceptionTypeCheck,_,_),{eexpr=TCall(_,_::[{eexpr=TTypeExpr(mt)}])}) ->
+				| TMeta ((Meta.ExceptionTypeCheck,_,_),{eexpr=TCall(_,_::[{eexpr=TTypeExpr(mt)}])})
+				| TMeta ((Meta.ExceptionTypeCheck,_,_),{eexpr=TUnop(Not,Prefix,{eexpr=TCall(_,_::[{eexpr=TTypeExpr(mt)}])})}) ->
 					catched_types := fst (type_global ctx mt e.epos) :: !catched_types
-				| TMeta ((Meta.ExceptionTypeCheck,_,_),{eexpr=TConst(TBool(true))}) ->
-					catched_types := core_type_global ctx "Dynamic" :: !catched_types
+				| TTry _ -> ()
 				| _ -> Type.iter find_meta e
 				)
 			in
@@ -5344,6 +5347,9 @@ let prepare_types types =
    and of the enum constructors, then their link *)
 exception Generation_failed of exn * Printexc.raw_backtrace
 
+let open_dump_file com file =
+	Path.create_file true "" [] [Gctx.defined_value_safe ~default:"dump" com Define.DumpPath; file]
+
 let generate_code ?(sequential=false) com =
 	let timer = Timer.start_timer com.timer_ctx in
 	let overrides = prepare_types com.types in
@@ -5425,7 +5431,7 @@ let generate_code ?(sequential=false) com =
 		DynArray.iter (fun o -> Array.iteri (fun i f -> if f.need_opt then DynArray.add todo (o,i)) o.o_funs) fresh;
 		let get_str = DynArray.get ctx.cstrings.arr in
 		if dump then begin
-			let ch = IO.output_channel (open_out_bin "dump/hlopt.txt") in
+			let ch = IO.output_channel (open_dump_file com "hlopt.txt") in
 			DynArray.iter (fun (o,i) ->
 				let f, dumpstr = Hlopt.optimize true get_str o.o_funs.(i) in
 				IO.nwrite_string ch dumpstr;
@@ -5516,7 +5522,7 @@ let generate com =
 	in
 
 	if dump then begin
-		let ch = open_out_bin "dump/hlcode.txt" in
+		let ch = open_dump_file com "hlcode.txt" in
 		Hlcode.dump (fun s -> output_string ch (s ^ "\n")) code;
 		close_out ch;
 	end;

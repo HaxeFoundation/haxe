@@ -449,12 +449,12 @@ match Array.to_list (Sys.argv) with
 			Printf.printf "%s" params;
 		| None ->
 			if Sys.win32 then
-				Printf.printf "-cclib -lpcre2-8 -cclib -lz -cclib -lcrypt32 -cclib -lmbedtls -cclib -lmbedcrypto -cclib -lmbedx509"
+				Printf.printf "-cclib -lpcre2-8 -cclib -lz -cclib -lcrypt32"
 			else
 				if Option.is_some (Sys.getenv_opt "STATICLINK") && os <> "macosx" then
-					Printf.printf "-cclib \"-Wl,-Bstatic -lpcre2-8 -lz -lmbedtls -lmbedx509 -lmbedcrypto -Wl,-Bdynamic \""
+					Printf.printf "-cclib \"-Wl,-Bstatic -lpcre2-8 -lz -lssl -lcrypto -Wl,-Bdynamic \""
 				else
-					Printf.printf "-cclib -lpcre2-8 -cclib -lz -cclib -lmbedtls -cclib -lmbedx509 -cclib -lmbedcrypto";
+					Printf.printf "-cclib -lpcre2-8 -cclib -lz";
 		end);
 		if os = "macosx" then Printf.printf " -cclib \"-framework Security -framework CoreFoundation\"";
 		Printf.printf ")";

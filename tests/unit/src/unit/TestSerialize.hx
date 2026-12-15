@@ -135,6 +135,26 @@ class TestSerialize extends Test {
 		}
 		f(nothing);
 
+		// ObjectMap key reached again while being serialized as a key
+		var inner = new haxe.ds.ObjectMap<Dynamic, Int>();
+		var key = {inner: inner};
+		inner.set(key, 1);
+		var outer = new haxe.ds.ObjectMap<Dynamic, Int>();
+		outer.set(key, 2);
+		var s = new Serializer();
+		s.useCache = true;
+		s.serialize(outer);
+		var outer2:haxe.ds.ObjectMap<Dynamic, Int> = Unserializer.run(s.toString());
+		eq(1, Lambda.count(outer2));
+		for (k in outer2.keys()) {
+			eq(2, outer2.get(k));
+			var inner2:haxe.ds.ObjectMap<Dynamic, Int> = k.inner;
+			eq(1, inner2.get(k));
+		}
+		eq(2, outer.get(key));
+		eq(1, inner.get(key));
+		eq(1, Reflect.fields(key).length);
+
 		// bytes
 		doTestBytes(haxe.io.Bytes.alloc(0));
 		doTestBytes(haxe.io.Bytes.ofString("A"));
@@ -148,6 +168,7 @@ class TestSerialize extends Test {
 		doTestBytes(b);
 		doTestBytesCrossPlatform();
 		doTestReset();
+		doTestInvalidData();
 
 		// recursivity
 		c.ref = c;
@@ -233,6 +254,30 @@ class TestSerialize extends Test {
 			if (i != byte)
 				break;
 		}
+
+		// no base64 padding
+		eq("s2:QQ", Serializer.run(haxe.io.Bytes.ofString("A")));
+		eq("s3:QUI", Serializer.run(haxe.io.Bytes.ofString("AB")));
+
+		// padded data, as emitted by older php versions
+		var u = new Unserializer("s4:QQ==s4:QUI=i5");
+		eq("A", (u.unserialize() : haxe.io.Bytes).toString());
+		eq("AB", (u.unserialize() : haxe.io.Bytes).toString());
+		eq(5, u.unserialize());
+	}
+
+	function doTestInvalidData() {
+		exc(() -> Unserializer.run("y-5:abc"));
+		exc(() -> Unserializer.run("s-5:QQ"));
+		exc(() -> Unserializer.run("au0h"));
+		exc(() -> Unserializer.run("au-3h"));
+		var name = Type.getEnumName(SimpleEnum);
+		exc(() -> Unserializer.run('jy${name.length}:$name:99:0'));
+		exc(() -> Unserializer.run('jy${name.length}:$name:-1:0'));
+		exc(() -> Unserializer.run('jy${name.length}:${name}0:0'));
+		var a:Array<Dynamic> = Unserializer.run("au1h");
+		eq(1, a.length);
+		eq(null, a[0]);
 	}
 
 	function doTestReset()

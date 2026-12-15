@@ -3,4 +3,5 @@
 --macro Macro.run()
 -hl bin/test.hl
 -D dump
+-D hl-check
 -main Main

@@ -94,7 +94,7 @@ install_system_packages() {
 	$SUDO apt-get update -qq
 	$SUDO apt-get install -qqy --no-install-recommends \
 		opam git curl ca-certificates zstd make gcc g++ m4 pkg-config unzip bzip2 rsync patch \
-		libpcre2-dev zlib1g-dev libzstd-dev libmbedtls-dev neko neko-dev >/dev/null
+		libpcre2-dev zlib1g-dev libzstd-dev libssl-dev neko neko-dev >/dev/null
 }
 
 opam_root_ready() {

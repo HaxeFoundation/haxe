@@ -272,12 +272,10 @@ and vinstance_kind =
 	| ILazyType of (Type.tlazy ref) * (unit -> value)
 	| IRef of Obj.t
 	(* SSL *)
-	| IMbedtlsConfig of Mbedtls.mbedtls_ssl_config
-	| IMbedtlsCtrDrbg of Mbedtls.mbedtls_ctr_drbg_context
-	| IMbedtlsEntropy of Mbedtls.mbedtls_entropy_context
-	| IMbedtlsPkContext of Mbedtls.mbedtls_pk_context
-	| IMbedtlsSsl of Mbedtls.mbedtls_ssl_context
-	| IMbedtlsX509Crt of Mbedtls.mbedtls_x509_crt
+	| ISslCertificate of Haxe_ssl.Certificate.t
+	| ISslKey of Haxe_ssl.Key.t
+	| ISslConnection of Haxe_ssl.Connection.t
+	| ISslConfig of Haxe_ssl.Config.t
 	| INormal
 	| IAtomicBool of bool Atomic.t
 	| IAtomicInt of int Atomic.t

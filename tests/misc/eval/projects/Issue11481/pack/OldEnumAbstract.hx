@@ -10,7 +10,6 @@ extern enum abstract OldEnumAbstract(Int) {
 	}
 
 	public macro static function f1() {
-		trace(SSL_TRANSPORT_STREAM);
 		return macro null;
 	}
 }

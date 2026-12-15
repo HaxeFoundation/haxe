@@ -1,0 +1,8 @@
+# the HL dumps are written to -D dump-path, which is created when missing
+--main Main
+-D dump
+-D dump-path=out
+--hl out/main.hl
+
+--next
+--run Main

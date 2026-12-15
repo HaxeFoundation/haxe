@@ -875,13 +875,6 @@ module Debug = struct
 			end
 		) g.g_var_infos
 
-	let platform_name_macro com =
-		if Define.defined com.defines Define.Macro then "macro"
-		else platform_name com.platform
-
-	let get_dump_path ctx c cf =
-		(ctx.com.dump_config.DumpConfig.dump_path) :: [platform_name_macro ctx.com] @ (fst c.cl_path) @ [Printf.sprintf "%s.%s" (snd c.cl_path) cf.cf_name]
-
 	let dot_debug ctx c cf =
 		let g = ctx.graph in
 		let start_graph ?(graph_config=[]) suffix =

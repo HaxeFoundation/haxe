@@ -31,6 +31,11 @@ runs:
       sudo ln -s $NEKOPATH/*.ndll                         /usr/local/lib/neko/
       echo "NEKOPATH=$NEKOPATH" >> $GITHUB_ENV
 
+  - name: Run ldconfig
+    if: runner.os == 'Linux'
+    shell: bash
+    run: sudo ldconfig
+
   - name: Print Neko version
     shell: bash
     run: neko -version 2>&1
