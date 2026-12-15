@@ -418,10 +418,13 @@ let generate_managed_class base_ctx tcpp_class =
     | Some s -> parent_id_folder (cur.tcl_id :: acc) s
     | None -> cur.tcl_id :: acc
   in
+  (* Ids are assigned per class path, so classes sharing a native path (e.g.
+     cpp.Pointer and cpp.ConstPointer) have the same id. dump_classes needs
+     distinct ids to terminate. *)
   let implemented_classes =
     tcpp_class
     |> parent_id_folder [ Int32.of_int 1 ]
-    |> List.sort compare
+    |> List.sort_uniq compare
   in
   let txt cId = Printf.sprintf "0x%08lx" cId in
   let rec dump_classes indent classes =
