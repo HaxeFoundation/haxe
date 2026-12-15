@@ -140,7 +140,7 @@ type context = {
 	cglobals : (string, ttype) lookup;
 	cstrings : (string, string) lookup;
 	cbytes : (bytes, bytes) lookup;
-	cfloats : (float, float) lookup;
+	cfloats : (int64, float) lookup;
 	cints : (int32, int32) lookup;
 	cnatives : (string * int, (string index * string index * ttype * functable index)) lookup;
 	cfids : (string * path, string * path) lookup;
@@ -526,7 +526,8 @@ let is_overridden ctx c f =
 	Hashtbl.mem ctx.overrides (f.cf_name,c.cl_path)
 
 let alloc_float ctx f =
-	lookup ctx.cfloats f (fun() -> f)
+	(* bits keep 0. and -0. apart *)
+	lookup ctx.cfloats (Int64.bits_of_float f) (fun() -> f)
 
 let alloc_i32 ctx i =
 	lookup ctx.cints i (fun() -> i)
