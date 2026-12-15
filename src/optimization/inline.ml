@@ -649,7 +649,10 @@ object(self)
 		drop_unused_vars e
 end
 
-let rec type_inline (ictx : inline_context) cf f ethis params tret config p ?(self_calling_closure=false) force =
+(* call_args: the argument types of the call's signature, which the typer unified the arguments with
+   (LateInline). After typing, a monomorph bound later can make an argument's own type no longer unify
+   with the signature (Class<Dynamic> against Class<O>). *)
+let rec type_inline (ictx : inline_context) cf f ethis params tret config p ?(self_calling_closure=false) ?(call_args=[]) force =
 	let scom = ictx.scom in
 	try
 		let cl = (match follow ethis.etype with
@@ -861,13 +864,15 @@ let rec type_inline (ictx : inline_context) cf f ethis params tret config p ?(se
 			Type.map_expr (map false false) e
 	in
 	let e = map true false f.tf_expr in
-	let rec arg_types params tf_args =
+	let rec arg_types params tf_args call_args =
 		match params, tf_args with
-		| e :: rest_params, _ :: rest_args -> ("",false,e.etype) :: arg_types rest_params rest_args
-		| [], (_, Some e) :: rest_args -> ("",true,mk_mono()) :: arg_types params rest_args
+		| e :: rest_params, _ :: rest_args ->
+			let t,call_args = match call_args with t :: call_args -> t,call_args | [] -> e.etype,[] in
+			("",false,t) :: arg_types rest_params rest_args call_args
+		| [], (_, Some e) :: rest_args -> ("",true,mk_mono()) :: arg_types params rest_args call_args
 		| _ -> []
 	in
-	let tl = arg_types params f.tf_args in
+	let tl = arg_types params f.tf_args call_args in
 	let e = state#finalize e tl tret has_params map_type p in
 	begin match ictx.typer with
 		| Some ctx when Meta.has (Meta.Custom ":debug.inline") ctx.f.meta ->
