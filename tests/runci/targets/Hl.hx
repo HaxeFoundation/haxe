@@ -12,36 +12,85 @@ class Hl {
 
 	static final hlBuild = Path.join([getDownloadPath(), "hashlink_build"]);
 
-	static final hlBinary = if (!commandSucceed("hl", ["--version"])) {
+	static var hlBinary = if (!commandSucceed("hl", ["--version"])) {
 			Path.join([getInstallPath(), "hashlink", systemName == 'Windows' ? '' : 'bin', "hl" + ((systemName == "Windows") ? ".exe" : "")]);
 		} else {
 			commandResult(if (systemName == "Windows") "where" else "which", ["hl"]).stdout.trim();
 		};
 
-	static final hlInstallBinDir = hlBinary.directory();
-	static final hlInstallDir = if (systemName == "Windows") hlInstallBinDir else hlInstallBinDir.directory();
-	static final hlInstallLibDir = if (systemName == "Windows") hlInstallDir else Path.join([hlInstallDir, "lib"]);
+	static var hlInstallBinDir = hlBinary.directory();
+	static var hlInstallDir = if (systemName == "Windows") hlInstallBinDir else hlInstallBinDir.directory();
+	static var hlInstallLibDir = if (systemName == "Windows") hlInstallDir else Path.join([hlInstallDir, "lib"]);
 
 	static var withJitTests = true;
 	static var withHlcTests = true;
 
 	static var msbuildPlatform:String = 'x64';
 
+	static var hlRelease:Null<String> = null;
+
+	static function installHlRelease() {
+		final platformName = switch (systemName) {
+			case "Linux" if (arch == Amd64): "linux-amd64";
+			case "Mac" if (arch == Amd64): "darwin";
+			case "Windows": "win";
+			case _: null;
+		}
+		if (platformName == null)
+			throw '--hl-release is only supported on x86_64 Linux, Mac and Windows';
+
+		final installDir = Path.join([getInstallPath(), 'hashlink-$hlRelease']);
+		hlInstallBinDir = hlInstallDir = hlInstallLibDir = installDir;
+		hlBinary = Path.join([installDir, "hl" + (systemName == "Windows" ? ".exe" : "")]);
+		switch (systemName) {
+			case "Linux": Sys.putEnv("LD_LIBRARY_PATH", installDir + ":" + (Sys.getEnv("LD_LIBRARY_PATH") ?? ""));
+			case "Mac": Sys.putEnv("DYLD_LIBRARY_PATH", installDir + ":" + (Sys.getEnv("DYLD_LIBRARY_PATH") ?? ""));
+			case _:
+		}
+		addToPATH(installDir);
+
+		if (FileSystem.exists(hlBinary)) {
+			infoMsg('hl $hlRelease has already been installed at $hlBinary.');
+		} else {
+			final archiveName = 'hashlink-$hlRelease.0-$platformName' + (systemName == "Windows" ? ".zip" : ".tar.gz");
+			final archive = Path.join([getDownloadPath(), archiveName]);
+			FileSystem.createDirectory(getDownloadPath());
+			runNetworkCommand("curl", ["-fsSL", 'https://github.com/HaxeFoundation/hashlink/releases/download/$hlRelease/$archiveName', "-o", archive]);
+			FileSystem.createDirectory(installDir);
+			runCommand("tar", ["-xf", archive, "-C", installDir, "--strip-components=1"]);
+		}
+		runCommand(hlBinary, ["--version"]);
+	}
+
+	static function getHlSrc() {
+		if (!FileSystem.exists(hlSrc))
+			runCommand("git", ["clone", "--depth=1", "https://github.com/HaxeFoundation/hashlink.git", hlSrc]);
+		else
+			infoMsg("Reusing hashlink repository");
+	}
+
 	static public function getHlDependencies() {
+		if (hlRelease != null)
+			installHlRelease();
+
 		Sys.putEnv("HASHLINK", hlInstallDir);
 		if (systemName == "Windows") {
 			Sys.putEnv("HASHLINK_SRC", hlInstallDir);
 			Sys.putEnv("HASHLINK_BIN", hlInstallBinDir);
 		}
 
+		if (hlRelease != null) {
+			// hlc uses the latest hashlink haxelib
+			getHlSrc();
+			haxelibDev("hashlink", '$hlSrc/other/haxelib/');
+			return;
+		}
+
 		if (FileSystem.exists(hlBinary)) {
 			infoMsg('hl has already been installed at $hlBinary.');
 			return;
 		}
-		if (!FileSystem.exists(hlSrc))
-			runCommand("git", ["clone", "--depth=1", "https://github.com/HaxeFoundation/hashlink.git", hlSrc]);
-		else
-			infoMsg("Reusing hashlink repository");
+		getHlSrc();
 
 		switch (systemName) {
 			case "Linux":
@@ -144,12 +193,17 @@ class Hl {
 		}
 		withJitTests = !testArgs.remove("--skip-hl-jit");
 		withHlcTests = !testArgs.remove("--skip-hlc");
+		final hlReleaseArgIndex = testArgs.lastIndexOf("--hl-release");
+		if (hlReleaseArgIndex != -1) {
+			hlRelease = testArgs[hlReleaseArgIndex + 1] ?? throw "--hl-release needs an argument";
+			testArgs.splice(hlReleaseArgIndex, 2);
+		}
 
 		haxeArgs = haxeArgs.concat(testArgs);
 
 		getHlDependencies();
 
-		final extraArgsList = [
+		final extraArgsList = if (hlRelease != null) [["-D", 'hl-ver=$hlRelease.0']] else [
 			for (analyzerArgs in [[], ["--undefine", "analyzer-optimize"]])
 				for (versionArgs in [["-D", "hl-ver=1.16.0"], ["-D", "hl-ver=1.16.0", "-D", "hl_legacy32"], ["-D", "hl-ver=2.0.0"]])
 					analyzerArgs.concat(versionArgs)
@@ -165,8 +219,10 @@ class Hl {
 			}
 		}
 
-		changeDirectory(threadsDir);
-		buildAndRun("build.hxml", "export/threads");
+		if (hlRelease == null || systemName != "Windows") {
+			changeDirectory(threadsDir);
+			buildAndRun("build.hxml", "export/threads");
+		}
 
 		changeDirectory(sysDir);
 		if (Hl.withJitTests) {
