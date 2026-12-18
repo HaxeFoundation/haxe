@@ -315,6 +315,12 @@ jobs:
         working-directory: ${{github.workspace}}/tests
         timeout-minutes: 25
 
+      - name: Test (HashLink 1.16 release)
+        if: ${{ !cancelled() && matrix.target == 'hl' && matrix.arch == 'x86' }}
+        run: haxe --run RunCi hl --hl-release 1.16
+        working-directory: ${{github.workspace}}/tests
+        timeout-minutes: 25
+
   test-docgen:
     needs: linux-build
     runs-on: ubuntu-22.04
@@ -586,6 +592,12 @@ jobs:
         env:
           MSYS2_LOCATION: ${{ matrix.target == 'lua' && steps.msys2.outputs.msys2-location || '' }}
 
+      - name: Test (HashLink 1.16 release)
+        if: ${{ !cancelled() && matrix.target == 'hl' }}
+        shell: pwsh
+        run: haxe --run RunCi hl --hl-release 1.16
+        working-directory: ${{github.workspace}}/tests
+        timeout-minutes: 25
 
   mac-build-universal:
     needs: mac-build
@@ -694,6 +706,11 @@ jobs:
         working-directory: ${{github.workspace}}/tests
         timeout-minutes: 60
 
+      - name: Test (HashLink 1.16 release)
+        if: ${{ !cancelled() && matrix.target == 'hl' && matrix.arch == 'x86_64' }}
+        run: haxe --run RunCi hl --hl-release 1.16
+        working-directory: ${{github.workspace}}/tests
+        timeout-minutes: 25
 
   deploy:
     if: success() && github.repository_owner == 'HaxeFoundation' && github.event_name != 'pull_request'

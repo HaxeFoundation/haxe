@@ -169,6 +169,7 @@ class TestHL extends Test {
 		return x;
 	}
 
+	#if !(hl_ver < version("2.0.0"))
 	public function testNumberCompareUnsigned() {
 		var a = new Numbers();
 		var b = new Numbers();
@@ -196,6 +197,7 @@ class TestHL extends Test {
 		t(cmovUI16(0x7FFF, 0x8000, 0xFFFF, 1, 2) == 0);
 		t(cmovUI16(0, 0xFFFF, 0x8000, 1, 2) == 3);
 	}
+	#end
 
 	public function testGuid() {
 		var num = new Numbers(); // prevent @:analyzer(ignore)
