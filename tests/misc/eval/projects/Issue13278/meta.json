@@ -1,0 +1,7 @@
+[
+	{
+		"metadata": ":withParams",
+		"doc": "Custom user metadata with parameters from json",
+		"params": ["Some value"]
+	}
+]
