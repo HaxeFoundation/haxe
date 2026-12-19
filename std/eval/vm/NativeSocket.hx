@@ -26,7 +26,7 @@ import sys.net.Socket;
 
 extern class NativeSocket {
 	function new():Void;
-	function accept():NativeSocket;
+	function accept():Null<NativeSocket>;
 	function bind(host:Int, port:Int):Void;
 	function close():Void;
 	function connect(host:Int, port:Int):Void;
@@ -36,7 +36,8 @@ extern class NativeSocket {
 	function receive(buf:haxe.io.Bytes, pos:Int, len:Int):Int;
 	function receiveChar():Int;
 	function send(buf:haxe.io.Bytes, pos:Int, len:Int):Int;
-	function sendChar(char:Int):Void;
+	function sendChar(char:Int):Int;
+	function setBlocking(b: Bool): Void;
 	function setFastSend(b:Bool):Void;
 	function setTimeout(timeout:Float):Void;
 	function shutdown(read:Bool, write:Bool):Void;
