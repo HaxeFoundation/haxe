@@ -27,8 +27,8 @@ import haxe.Int32;
 /**
 	An Output is an abstract write. A specific output implementation will only
 	have to override the `writeByte` and maybe the `write`, `flush` and `close`
-	methods. See `File.write` and `String.write` for two ways of creating an
-	Output.
+	methods. Use `sys.io.File.write` to open a file for writing or
+	`haxe.io.BytesOutput` to write to an in-memory buffer.
 **/
 abstract class Output {
 	/**
