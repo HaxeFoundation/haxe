@@ -1,7 +1,7 @@
 package unit.issues;
 
 class Issue13269 extends unit.Test {
-	#if !(jvm || flash || lua || cppia) // #13270
+	#if !(jvm || flash || lua || cppia || (hl && hl_ver < version("2.0.0"))) // #13270
 	function test() {
 		var zero = 0.;
 		var negZero = -0.;
