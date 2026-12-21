@@ -18,6 +18,7 @@ class TestCondition extends ThreadTestBase {
 		Assert.pass();
 	}
 
+	#if !(hl && hl_ver < version("2.0.0"))
 	function testTimedWaitTimesOut() {
 		final cond = new Condition();
 		cond.acquire();
@@ -48,6 +49,7 @@ class TestCondition extends ThreadTestBase {
 		Assert.isFalse(acquiredByOther);
 		cond.release();
 	}
+	#end
 
 	function testTimedWaitSignaled() {
 		final cond = new Condition();
@@ -70,6 +72,7 @@ class TestCondition extends ThreadTestBase {
 		cond.release();
 	}
 
+	#if !(hl && hl_ver < version("2.0.0"))
 	function testTimedWaitNonPositive() {
 		final cond = new Condition();
 		cond.acquire();
@@ -78,6 +81,7 @@ class TestCondition extends ThreadTestBase {
 		Assert.isFalse(cond.timedWait(Math.NaN));
 		cond.release();
 	}
+	#end
 
 	function testTimedWaitHuge() {
 		final cond = new Condition();

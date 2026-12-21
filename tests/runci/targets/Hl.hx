@@ -163,7 +163,7 @@ class Hl {
 			runCommand("MSBuild.exe", [
 				'$dir/$filename.sln',
 				'-nologo', '-verbosity:minimal',
-				'-t:$filename',
+				'-t:$filename:Rebuild',
 				'-property:Configuration=Release',
 				'-property:Platform=$msbuildPlatform'
 			]);
@@ -203,7 +203,8 @@ class Hl {
 
 		getHlDependencies();
 
-		final extraArgsList = if (hlRelease != null) [["-D", 'hl-ver=$hlRelease.0']] else [
+		final hlVerArgs = ["-D", 'hl-ver=${hlRelease ?? "2.0"}.0'];
+		final extraArgsList = if (hlRelease != null) [hlVerArgs] else [
 			for (analyzerArgs in [[], ["--undefine", "analyzer-optimize"]])
 				for (versionArgs in [["-D", "hl-ver=1.16.0"], ["-D", "hl-ver=1.16.0", "-D", "hl_legacy32"], ["-D", "hl-ver=2.0.0"]])
 					analyzerArgs.concat(versionArgs)
@@ -219,10 +220,8 @@ class Hl {
 			}
 		}
 
-		if (hlRelease == null || systemName != "Windows") {
-			changeDirectory(threadsDir);
-			buildAndRun("build.hxml", "export/threads");
-		}
+		changeDirectory(threadsDir);
+		buildAndRun("build.hxml", "export/threads", hlVerArgs);
 
 		changeDirectory(sysDir);
 		if (Hl.withJitTests) {
