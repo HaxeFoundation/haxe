@@ -7,6 +7,7 @@ on:
 
 env:
   OCAML_VERSION: 5.3.0
+  HL_RELEASE: "1.16"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -315,9 +316,9 @@ jobs:
         working-directory: ${{github.workspace}}/tests
         timeout-minutes: 25
 
-      - name: Test (HashLink 1.16 release)
+      - name: Test (HashLink ${{ env.HL_RELEASE }} release)
         if: ${{ !cancelled() && matrix.target == 'hl' && matrix.arch == 'x86' }}
-        run: haxe --run RunCi hl --hl-release 1.16
+        run: haxe --run RunCi hl --hl-release ${{ env.HL_RELEASE }}
         working-directory: ${{github.workspace}}/tests
         timeout-minutes: 25
 
@@ -592,10 +593,10 @@ jobs:
         env:
           MSYS2_LOCATION: ${{ matrix.target == 'lua' && steps.msys2.outputs.msys2-location || '' }}
 
-      - name: Test (HashLink 1.16 release)
+      - name: Test (HashLink ${{ env.HL_RELEASE }} release)
         if: ${{ !cancelled() && matrix.target == 'hl' }}
         shell: pwsh
-        run: haxe --run RunCi hl --hl-release 1.16
+        run: haxe --run RunCi hl --hl-release ${{ env.HL_RELEASE }}
         working-directory: ${{github.workspace}}/tests
         timeout-minutes: 25
 
@@ -706,9 +707,9 @@ jobs:
         working-directory: ${{github.workspace}}/tests
         timeout-minutes: 60
 
-      - name: Test (HashLink 1.16 release)
+      - name: Test (HashLink ${{ env.HL_RELEASE }} release)
         if: ${{ !cancelled() && matrix.target == 'hl' && matrix.arch == 'x86_64' }}
-        run: haxe --run RunCi hl --hl-release 1.16
+        run: haxe --run RunCi hl --hl-release ${{ env.HL_RELEASE }}
         working-directory: ${{github.workspace}}/tests
         timeout-minutes: 25
 
