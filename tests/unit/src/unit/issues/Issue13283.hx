@@ -5,7 +5,8 @@ import haxe.io.FPHelper;
 class Issue13283 extends unit.Test {
 	static inline final ZERO = 0.;
 
-	// constants, negated by the compiler
+	#if !(lua && !(lua_ver >= 5.2 || lua_jit)) // Lua 5.1 merges 0. and -0. constants
+	// constants the compiler can fold
 	function testCompileTime() {
 		var zero = 0.;
 		eq(1, sign(-zero));
@@ -31,6 +32,7 @@ class Issue13283 extends unit.Test {
 		eq(1, sign(negZero + -0.));
 		eq(1, sign(-0. + negZero));
 	}
+	#end
 
 	// runtime values, so the compiler can't fold the negations
 	function testRuntime() {
@@ -57,7 +59,7 @@ class Issue13283 extends unit.Test {
 		eq(Math.NEGATIVE_INFINITY, neg(Math.POSITIVE_INFINITY));
 		t(Math.isNaN(neg(Math.NaN)));
 
-		// result written directly to a stack slot
+		// negation under register pressure
 		eq(1, sign(negSpill(zero)));
 		eq(0, sign(negSpill(negZero)));
 		eq(-1.5, negSpill(1.5));
@@ -65,7 +67,9 @@ class Issue13283 extends unit.Test {
 		// negation flips the sign bit, NaN included
 		var nan = Math.NaN;
 		#if !(neko || php) // -x is x * -1 there, which keeps the sign of NaN
+		#if !(lua && !(lua_ver >= 5.2 || lua_jit)) // no string.pack in Lua 5.1: FPHelper can't read the sign of NaN
 		eq(1 - sign(nan), sign(neg(nan)));
+		#end
 		#end
 
 		#if (static && !flash) // no Single type on dynamic targets and flash
