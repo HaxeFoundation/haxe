@@ -64,7 +64,7 @@ class Issue13283 extends unit.Test {
 
 		// negation flips the sign bit, NaN included
 		var nan = Math.NaN;
-		#if !neko // no negation in neko: -x is x * -1, which keeps the sign of NaN
+		#if !(neko || php) // -x is x * -1 there, which keeps the sign of NaN
 		eq(1 - sign(nan), sign(neg(nan)));
 		#end
 
