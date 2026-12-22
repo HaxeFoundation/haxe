@@ -16,6 +16,22 @@ class Issue13283 extends unit.Test {
 		eq(-1.5, -(1.5));
 	}
 
+	// x + 0 can't be simplified to x: -0. + 0. should be +0.
+	function testAddZero() {
+		var negZero = Std.parseFloat("-0");
+		eq(0, sign(0 + negZero));
+		eq(0, sign(negZero + 0));
+		eq(0, sign(0. + negZero));
+		eq(0, sign(negZero + 0.));
+		eq(0, sign(negZero - -0.));
+
+		// non-regression
+		eq(1, sign(negZero - 0));
+		eq(1, sign(negZero - 0.));
+		eq(1, sign(negZero + -0.));
+		eq(1, sign(-0. + negZero));
+	}
+
 	// runtime values, so the compiler can't fold the negations
 	function testRuntime() {
 		var zero = Std.parseFloat("0");

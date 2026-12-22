@@ -80,19 +80,26 @@ let optimize_binop scom e op e1 e2 =
 		| TAbstract({ a_path = [],("Float"|"Int") },_) -> true
 		| _ -> false
 	in
+	let is_int t =
+		match follow t with
+		| TAbstract({ a_path = [],"Int" },_) -> true
+		| _ -> false
+	in
+	(* x + -0. and x - 0. are x, but x + 0. isn't: -0. + 0. should be +0. *)
+	let is_zero v neg = Int64.bits_of_float (float_of_string v) = (if neg then Int64.min_int else 0L) in
 	let check_float op f1 f2 =
 		let f = op f1 f2 in
 		let fstr = Numeric.float_repres f in
 		if (match classify_float f with FP_nan | FP_infinite -> false | _ -> float_of_string fstr = f) then { e with eexpr = TConst (TFloat fstr) } else e
 	in
 	(match e1.eexpr, e2.eexpr with
-	| TConst (TInt 0l) , _ when op = OpAdd && is_numeric e2.etype -> e2
+	| TConst (TInt 0l) , _ when op = OpAdd && is_int e2.etype -> e2
 	| TConst (TInt 1l) , _ when op = OpMult -> e2
-	| TConst (TFloat v) , _ when op = OpAdd && float_of_string v = 0. && is_float e2.etype -> e2
+	| TConst (TFloat v) , _ when op = OpAdd && is_zero v true && is_float e2.etype -> e2
 	| TConst (TFloat v) , _ when op = OpMult && float_of_string v = 1. && is_float e2.etype -> e2
-	| _ , TConst (TInt 0l) when (match op with OpAdd -> is_numeric e1.etype | OpSub | OpShr | OpShl -> true | _ -> false) -> e1 (* bits operations might cause overflow *)
+	| _ , TConst (TInt 0l) when (match op with OpAdd -> is_int e1.etype | OpSub | OpShr | OpShl -> true | _ -> false) -> e1 (* bits operations might cause overflow *)
 	| _ , TConst (TInt 1l) when op = OpMult -> e1
-	| _ , TConst (TFloat v) when (match op with OpAdd | OpSub -> float_of_string v = 0. && is_float e1.etype | _ -> false) -> e1 (* bits operations might cause overflow *)
+	| _ , TConst (TFloat v) when (match op with OpAdd -> is_zero v true | OpSub -> is_zero v false | _ -> false) && is_float e1.etype -> e1 (* bits operations might cause overflow *)
 	| _ , TConst (TFloat v) when op = OpMult && float_of_string v = 1. && is_float e1.etype -> e1
 	| TConst TNull, TConst TNull ->
 		(match op with
