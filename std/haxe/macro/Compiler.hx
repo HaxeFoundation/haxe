@@ -365,7 +365,7 @@ class Compiler {
 				metadata: c.metadata,
 				doc: c.doc,
 				links: c.links,
-				params: c.parmas,
+				params: c.params,
 				platforms: c.platforms != null ? stringToPlatforms(c.platforms) : null,
 				targets: c.targets
 			};

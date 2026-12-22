@@ -1,0 +1,2 @@
+--macro haxe.macro.Compiler.registerMetadataDescriptionFile('meta.json', 'myapp')
+--help-user-metas
