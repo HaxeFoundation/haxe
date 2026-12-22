@@ -227,6 +227,10 @@ let optimize_unop e op flag esub =
 		| TAbstract({a_path = [],"Int"},_) -> true
 		| _ -> false
 	in
+	let is_float t = match follow t with
+		| TAbstract({a_path = [],"Float"},_) -> true
+		| _ -> false
+	in
 	match op, esub.eexpr with
 		| Not, _ ->
 			let rec transform e esub = match esub.eexpr with
@@ -252,6 +256,7 @@ let optimize_unop e op flag esub =
 				| _ -> e
 			in
 			transform e esub
+		| Neg, TConst (TInt 0l) when is_float e.etype -> { e with eexpr = TConst (TFloat "-0.") } (* Int has no -0 *)
 		| Neg, TConst (TInt i) -> { e with eexpr = TConst (TInt (Int32.neg i)) }
 		| NegBits, TConst (TInt i) -> { e with eexpr = TConst (TInt (Int32.lognot i)) }
 		| Neg, TConst (TFloat f) ->

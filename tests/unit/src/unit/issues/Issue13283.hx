@@ -12,6 +12,7 @@ class Issue13283 extends unit.Test {
 		eq(1, sign(-zero));
 		eq(1, sign(-ZERO));
 		eq(1, sign(negInline(0.)));
+		eq(1, sign(negInline(0)));
 		eq(0, sign(-(-zero)));
 		eq(0, sign(negInline(-0.)));
 		eq(-1.5, -(1.5));
