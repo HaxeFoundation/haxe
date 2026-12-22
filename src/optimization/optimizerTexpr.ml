@@ -213,7 +213,7 @@ let optimize_binop scom e op e1 e2 =
 let optimize_unop e op flag esub =
 	let is_int t = ExtType.is_int (follow t) in
 	let is_float t = match follow t with
-		| TAbstract({a_path = [],"Float"},_) -> true
+		| TAbstract({a_path = [],("Float"|"Single")},_) -> true
 		| _ -> false
 	in
 	match op, esub.eexpr with

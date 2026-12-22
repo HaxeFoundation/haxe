@@ -16,6 +16,10 @@ class Issue13283 extends unit.Test {
 		eq(0, sign(-(-zero)));
 		eq(0, sign(negInline(-0.)));
 		eq(-1.5, -(1.5));
+
+		#if (static && !flash) // no Single type on dynamic targets and flash
+		eq(1, signSingle(negInlineSingle(0)));
+		#end
 	}
 
 	// x + 0 can't be simplified to x: -0. + 0. should be +0.
@@ -125,6 +129,10 @@ class Issue13283 extends unit.Test {
 	}
 
 	static function negSingle(v:Single):Single {
+		return -v;
+	}
+
+	static inline function negInlineSingle(v:Single):Single {
 		return -v;
 	}
 
