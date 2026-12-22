@@ -97,45 +97,32 @@ private typedef ERegValue = hl.Abstract<"ereg">;
 
 	public function split(s:String):Array<String> {
 		var pos = 0;
-		var len = s.length;
+		var next = 0;
 		var a = new Array();
-		var first = true;
 		do {
-			if (!regexp_match(r, s.bytes, pos, len))
+			if (next > s.length || !regexp_match(r, s.bytes, next, s.length - next))
 				break;
 			var plen = 0;
 			var p = regexp_matched_pos(r, 0, plen);
-			if (plen == 0 && !first) {
-				if (p == s.length)
-					break;
-				p++;
-			}
 			a.push(s.substr(pos, p - pos));
-			var tot = p + plen - pos;
-			pos += tot;
-			len -= tot;
-			first = false;
+			pos = p + plen;
+			// after an empty match, search from the next character so it is not found again
+			next = plen == 0 ? pos + 1 : pos;
 		} while (global);
-		a.push(s.substr(pos, len));
+		a.push(s.substr(pos));
 		return a;
 	}
 
 	public function replace(s:String, by:String):String {
 		var b = new StringBuf();
 		var pos = 0;
-		var len = s.length;
+		var next = 0;
 		var a = by.split("$");
-		var first = true;
 		do {
-			if (!regexp_match(r, s.bytes, pos, len))
+			if (next > s.length || !regexp_match(r, s.bytes, next, s.length - next))
 				break;
 			var plen = 0;
 			var p = regexp_matched_pos(r, 0, plen);
-			if (plen == 0 && !first) {
-				if (p == s.length)
-					break;
-				p++;
-			}
 			b.addSub(s, pos, p - pos);
 			if (a.length > 0)
 				b.add(a[0]);
@@ -165,12 +152,10 @@ private typedef ERegValue = hl.Abstract<"ereg">;
 					b.add("$" + k);
 				i++;
 			}
-			var tot = p + plen - pos;
-			pos += tot;
-			len -= tot;
-			first = false;
+			pos = p + plen;
+			next = plen == 0 ? pos + 1 : pos;
 		} while (global);
-		b.addSub(s, pos, len);
+		b.addSub(s, pos, s.length - pos);
 		return b.toString();
 	}
 
