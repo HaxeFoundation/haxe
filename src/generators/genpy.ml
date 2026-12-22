@@ -977,6 +977,7 @@ module Printer = struct
 		pc_next_anon_func : unit -> string;
 		pc_debug : bool;
 		pc_com : Gctx.t;
+		pc_function_depth : int;
 	}
 
 	let has_feature pctx = Gctx.has_feature pctx.pc_com
@@ -990,6 +991,7 @@ module Printer = struct
 				pc_next_anon_func = (fun () -> incr n; Printf.sprintf "anon_%i" !n);
 				pc_debug = debug;
 				pc_com = com;
+				pc_function_depth = 0;
 			}
 		)
 
@@ -1147,7 +1149,7 @@ module Printer = struct
 			| Some s -> handle_keywords s
 		in
 		let s_args = print_args pctx tf.tf_args p in
-		let s_expr = print_expr {pctx with pc_indent = "    " ^ pctx.pc_indent} tf.tf_expr in
+		let s_expr = print_expr {pctx with pc_indent = "    " ^ pctx.pc_indent; pc_function_depth = pctx.pc_function_depth + 1} tf.tf_expr in
 		Printf.sprintf "def %s(%s):\n%s    %s" s_name s_args pctx.pc_indent s_expr
 
 	and print_tarray_list pctx e1 e2 =
@@ -1392,6 +1394,9 @@ module Printer = struct
 
 	and print_field pctx e1 fa is_assign =
 		let obj = match e1.eexpr with
+			(* super() needs the first argument of the method, so it doesn't work in the local functions
+			   that the transformer generates. *)
+			| TConst TSuper when pctx.pc_function_depth > 1 -> "super(__class__, self)"
 			| TConst TSuper -> "super()"
 			| _ -> print_expr pctx e1
 		in
