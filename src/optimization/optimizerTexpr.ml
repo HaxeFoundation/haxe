@@ -70,21 +70,9 @@ let create_affection_checker () =
 	might_be_affected,collect_modified_locals
 
 let optimize_binop scom e op e1 e2 =
-	let is_float t =
-		match follow t with
-		| TAbstract({ a_path = [],"Float" },_) -> true
-		| _ -> false
-	in
-	let is_numeric t =
-		match follow t with
-		| TAbstract({ a_path = [],("Float"|"Int") },_) -> true
-		| _ -> false
-	in
-	let is_int t =
-		match follow t with
-		| TAbstract({ a_path = [],"Int" },_) -> true
-		| _ -> false
-	in
+	let is_float t = ExtType.is_float (follow t) in
+	let is_numeric t = ExtType.is_numeric (follow t) in
+	let is_int t = ExtType.is_int (follow t) in
 	(* x + -0. and x - 0. are x, but x + 0. isn't: -0. + 0. should be +0. *)
 	let is_zero v neg = Int64.bits_of_float (float_of_string v) = (if neg then Int64.min_int else 0L) in
 	let check_float op f1 f2 =
@@ -223,10 +211,7 @@ let optimize_binop scom e op e1 e2 =
 		e)
 
 let optimize_unop e op flag esub =
-	let is_int t = match follow t with
-		| TAbstract({a_path = [],"Int"},_) -> true
-		| _ -> false
-	in
+	let is_int t = ExtType.is_int (follow t) in
 	let is_float t = match follow t with
 		| TAbstract({a_path = [],"Float"},_) -> true
 		| _ -> false
