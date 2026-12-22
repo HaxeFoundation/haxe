@@ -19,7 +19,9 @@ class Issue13269 extends unit.Test {
 		feq(0, Math.atan2(0, zero));
 		feq(Math.PI, Math.atan2(0, negZero));
 		feq(0, Math.atan2(0, zeroDefault()));
+		#if !cpp // optional args are boxed: https://github.com/HaxeFoundation/hxcpp/pull/1476
 		feq(Math.PI, Math.atan2(0, negZeroDefault()));
+		#end
 	}
 
 	static function negZeroDefault(x = -0.) {
