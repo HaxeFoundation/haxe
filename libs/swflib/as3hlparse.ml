@@ -505,7 +505,7 @@ and ('hl,'item) index_lookup = {
 and flatten_ctx = {
 	fints : (hl_int,as3_int) lookup;
 	fuints : (hl_uint,as3_uint) lookup;
-	ffloats : (hl_float,as3_float) lookup;
+	ffloats : (int64,as3_float) lookup;
 	fidents : (hl_ident,as3_ident) lookup;
 	fnamespaces : (hl_namespace,as3_namespace) lookup;
 	fnsets : (hl_ns_set,as3_ns_set) lookup;
@@ -570,6 +570,9 @@ let lookup_ident ctx i = lookup ctx ctx.fidents i
 
 let lookup_name ctx n = lookup ctx ctx.fnames n
 
+(* bits keep 0. and -0. apart *)
+let lookup_float ctx f = lookup ctx ctx.ffloats (Int64.bits_of_float f)
+
 let lookup_method ctx m : as3_method_type index_nz =
 	lookup_index_nz ctx ctx.fmethods m
 
@@ -615,7 +618,7 @@ let flatten_value ctx = function
 	| HVString s -> A3VString (lookup_ident ctx s)
 	| HVInt i -> A3VInt (lookup ctx ctx.fints i)
 	| HVUInt i -> A3VUInt (lookup ctx ctx.fuints i)
-	| HVFloat f -> A3VFloat (lookup ctx ctx.ffloats f)
+	| HVFloat f -> A3VFloat (lookup_float ctx f)
 	| HVNamespace (n,ns) -> A3VNamespace (n,lookup ctx ctx.fnamespaces ns)
 
 let flatten_field ctx f =
@@ -695,7 +698,7 @@ let flatten_opcode ctx i = function
 	| HString s -> A3String (lookup_ident ctx s)
 	| HIntRef i -> A3IntRef (lookup ctx ctx.fints i)
 	| HUIntRef i -> A3UIntRef (lookup ctx ctx.fuints i)
-	| HFloat f -> A3Float (lookup ctx ctx.ffloats f)
+	| HFloat f -> A3Float (lookup_float ctx f)
 	| HScope -> A3Scope
 	| HNamespace n -> A3Namespace (lookup ctx ctx.fnamespaces n)
 	| HNext (r1,r2) -> A3Next (r1,r2)
@@ -892,7 +895,7 @@ let flatten t =
 	let rec ctx = {
 		fints = new_lookup id;
 		fuints = new_lookup id;
-		ffloats = new_lookup id;
+		ffloats = new_lookup (fun _ bits -> Int64.float_of_bits bits);
 		fidents = new_lookup id;
 		fnamespaces = new_lookup flatten_namespace;
 		fnsets = new_lookup flatten_ns_set;
