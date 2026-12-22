@@ -50,9 +50,18 @@ let utf8jvm (input : string) : bytes =
 	IO.close_out channel
 ;;
 
+(* compares floats by bits, so 0. and -0. get separate entries *)
+module ConstantHashtbl = Hashtbl.Make(struct
+	type t = jvm_constant
+	let equal c1 c2 = match c1,c2 with
+		| ConstFloat f1,ConstFloat f2 | ConstDouble f1,ConstDouble f2 -> Int64.bits_of_float f1 = Int64.bits_of_float f2
+		| _ -> c1 = c2
+	let hash = Hashtbl.hash
+end)
+
 class constant_pool = object(self)
 	val pool = DynArray.create ();
-	val lut = Hashtbl.create 0;
+	val lut = ConstantHashtbl.create 0;
 	val luti = Hashtbl.create 0;
 	val mutable next_index = 1;
 	val mutable closed = false
@@ -60,13 +69,13 @@ class constant_pool = object(self)
 
 	method add const =
 		try
-			Hashtbl.find lut const
+			ConstantHashtbl.find lut const
 		with Not_found ->
 			assert (not closed);
 			let i = next_index in
 			next_index <- next_index + 1;
 			DynArray.add pool const;
-			Hashtbl.add lut const i;
+			ConstantHashtbl.add lut const i;
 			Hashtbl.add luti i (DynArray.length pool - 1);
 			match const with
 			| ConstDouble _ | ConstLong _ ->
