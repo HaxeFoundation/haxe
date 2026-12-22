@@ -248,7 +248,7 @@ let optimize_unop e op flag esub =
 		| Neg, TConst (TInt i) -> { e with eexpr = TConst (TInt (Int32.neg i)) }
 		| NegBits, TConst (TInt i) -> { e with eexpr = TConst (TInt (Int32.lognot i)) }
 		| Neg, TConst (TFloat f) ->
-			let v = 0. -. float_of_string f in
+			let v = -. (float_of_string f) in
 			let vstr = Numeric.float_repres v in
 			if float_of_string vstr = v then
 				{ e with eexpr = TConst (TFloat vstr) }
