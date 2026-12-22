@@ -65,11 +65,11 @@ class Issue13283 extends unit.Test {
 		eq(-1.5, negSpill(1.5));
 
 		// negation flips the sign bit, NaN included
-		#if !(lua && !(lua_ver >= 5.2 || lua_jit)) // genlua emits an unused NaN local as a bare (0/0), invalid Lua
+		#if !(lua && !(lua_ver >= 5.3)) // genlua emits an unused NaN local as a bare (0/0), invalid Lua
 		var nan = Math.NaN;
 		#end
 		#if !(neko || php) // -x is x * -1 there, which keeps the sign of NaN
-		#if !(lua && !(lua_ver >= 5.2 || lua_jit)) // no string.pack in Lua 5.1: FPHelper can't read the sign of NaN
+		#if !(lua && !(lua_ver >= 5.3)) // no string.pack before Lua 5.3 and in LuaJIT: FPHelper can't read the sign of NaN
 		eq(1 - sign(nan), sign(neg(nan)));
 		#end
 		#end
