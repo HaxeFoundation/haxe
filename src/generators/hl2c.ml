@@ -293,6 +293,9 @@ let rec define_type gctx ctx t =
 let define_proto_compat ctx =
 	define ctx "#ifndef hl_vobj_proto\n#define hl_vobj_proto(t) ((t)->vobj_proto)\n#define hl_type_proto_slots(nproto) 1\n#endif"
 
+let define_barrier_compat ctx =
+	define ctx "#ifndef HL__SET_PTR\n#define HL__SET_PTR(addr,v) addr = v\n#define HL__SET_STRUCT(addr,v) addr = v\n#endif"
+
 let type_value gctx ctx t =
 	let n = type_name gctx t in
 	match t with
@@ -671,15 +674,28 @@ let generate_function gctx ctx f =
 				Globals.die "" __LOC__
 	in
 
+	(* write to GC memory, see hl_gc_write_barrier in hl.h *)
+	let heap_set addr t v =
+		match t with
+		| HPacked _ ->
+			define_barrier_compat ctx;
+			sprintf "HL__SET_STRUCT(%s,%s)" addr v
+		| _ when is_ptr t ->
+			define_barrier_compat ctx;
+			sprintf "HL__SET_PTR(%s,%s)" addr v
+		| _ ->
+			sprintf "%s = %s" addr v
+	in
+
 	let set_field obj fid v =
 		match rtype obj with
 		| HObj o | HStruct o ->
 			let name, t = resolve_field o fid in
-			sexpr "%s->%s = %s" (reg obj) (obj_field fid name) (rcast v t)
+			sexpr "%s" (heap_set (sprintf "%s->%s" (reg obj) (obj_field fid name)) t (rcast v t))
 		| HVirtual vp ->
 			let name, nid, t = vp.vfields.(fid) in
 			let dset = sprintf "hl_dyn_set%s(%s->value,%ld/*%s*/%s,%s)" (dyn_prefix t) (reg obj) (hash gctx nid) name (type_value_opt (rtype v)) (reg v) in
-			sexpr "if( hl_vfields(%s)[%d] ) *(%s*)(hl_vfields(%s)[%d]) = (%s)%s; else %s" (reg obj) fid (ctype t) (reg obj) fid (ctype t) (reg v) dset
+			sexpr "if( hl_vfields(%s)[%d] ) %s; else %s" (reg obj) fid (heap_set (sprintf "*(%s*)(hl_vfields(%s)[%d])" (ctype t) (reg obj) fid) t (sprintf "(%s)%s" (ctype t) (reg v))) dset
 		| _ ->
 			Globals.die "" __LOC__
 	in
@@ -1069,9 +1085,9 @@ let generate_function gctx ctx f =
 		| OSetArray (arr,idx,v) ->
 			(match rtype arr with
 			| HAbstract _ ->
-				sexpr "((%s)%s)[%s] = *%s" (ctype (rtype v)) (reg arr) (reg idx) (reg v)
+				sexpr "%s" (heap_set (sprintf "((%s)%s)[%s]" (ctype (rtype v)) (reg arr) (reg idx)) (HPacked (rtype v)) ("*" ^ reg v))
 			| _ ->
-				sexpr "((%s*)(%s + 1))[%s] = %s" (ctype (rtype v)) (reg arr) (reg idx) (reg v))
+				sexpr "%s" (heap_set (sprintf "((%s*)(%s + 1))[%s]" (ctype (rtype v)) (reg arr) (reg idx)) (rtype v) (reg v)))
 		| OSafeCast (r,v) ->
 			let tsrc = rtype v in
 			let t = rtype r in
@@ -1094,7 +1110,7 @@ let generate_function gctx ctx f =
 		| OUnref (r,v) ->
 			sexpr "%s = *%s" (reg r) (reg v)
 		| OSetref (r,v) ->
-			sexpr "*%s = %s" (reg r) (reg v)
+			sexpr "%s" (heap_set ("*" ^ reg r) (rtype v) (reg v))
 		| OToVirtual (r,v) ->
 			sexpr "%s = hl_to_virtual(%s,(vdynamic*)%s)" (reg r) (type_value ctx (rtype r)) (reg v)
 		| ODynGet (r,o,sid) ->
@@ -1126,7 +1142,7 @@ let generate_function gctx ctx f =
 			sexpr "%s((%s*)%s)->p%d" (rassign r tl.(pid)) tname (reg e) pid
 		| OSetEnumField (e,pid,r) ->
 			let tname, (_,_,tl) = (match rtype e with HEnum e -> enum_constr_type gctx ctx e 0, e.efields.(0) | _ -> Globals.die "" __LOC__) in
-			sexpr "((%s*)%s)->p%d = (%s)%s" tname (reg e) pid (ctype tl.(pid)) (reg r)
+			sexpr "%s" (heap_set (sprintf "((%s*)%s)->p%d" tname (reg e) pid) tl.(pid) (sprintf "(%s)%s" (ctype tl.(pid)) (reg r)))
 		| OSwitch (r,idx,eend) ->
 			sline "switch(%s) {" (reg r);
 			block();
@@ -2030,6 +2046,7 @@ let write_c com file (code:code) gnames num_domains =
 	List.iter (sline "#  include <%s>") gctx.cfiles;
 	line "#endif";
 	line "";
+	line "#define HLC_WRITE_BARRIERS";
 	line "#include <hlc_main.c>";
 	line "";
 	expr "void hl_init_hashes()";
