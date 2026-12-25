@@ -490,7 +490,7 @@ let anon_field_read proto i name p v = match vresolve v with
 	| VObject o ->
 		begin match o.oproto with
 		| OProto proto' when proto' == proto ->
-			o.ofields.(i)
+			object_field_at o i
 		| _ ->
 			object_field o name
 		end
@@ -730,11 +730,11 @@ let emit_vector_read_write exec1 p1 exec2 p2 exec3 fop prefix = fun env ->
 
 (* Ops *)
 
-let emit_eq_null exec = fun env -> match exec env with
+let emit_eq_null exec = fun env -> match vresolve (exec env) with
 	| VNull -> VTrue
 	| _ -> VFalse
 
-let emit_not_eq_null exec = fun env -> match exec env with
+let emit_not_eq_null exec = fun env -> match vresolve (exec env) with
 	| VNull -> VFalse
 	| _ -> VTrue
 

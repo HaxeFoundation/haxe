@@ -114,9 +114,12 @@ class file_keys = object(self)
 			Hashtbl.add cache file key;
 			key
 
-	method generate_virtual mpath step =
+	(* The file of a module defined by a macro. A module path is defined at most
+	   once per context, so the name does not depend on the order in which macros
+	   define modules, nor on the compilation (cold or through the server). *)
+	method generate_virtual mpath =
 		let base = match fst mpath with | [] -> "." | pack -> ExtLib.String.join "/" pack in
-		Printf.sprintf "%s/%s_%i" base (snd mpath) step
+		Printf.sprintf "%s/%s" base (snd mpath)
 
 end
 

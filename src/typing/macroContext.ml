@@ -230,6 +230,10 @@ let make_macro_com_api com mcom p =
 		get_build_fields = (fun() ->
 			bad_stage ()
 		);
+		partially_built_class_read = (fun _ -> ());
+		class_built_by_expansion = (fun _ -> true);
+		field_body_read = (fun _ -> ());
+		declared_meta_read = (fun _ -> ());
 		define_type = (fun v mdep ->
 			bad_stage ()
 		);
@@ -322,15 +326,37 @@ let add_defining_dependency mctx mnew mdep =
 
 let make_macro_api ctx mctx p =
 	(* Reading a class whose build is not finished, other than the class being
-	   built, depends on typing order (a cycle error in Haxe 6). *)
-	MacroApi.partially_built_class_read_hook := (fun c ->
-		let is_local_class = match ctx.c.get_build_infos() with
-			| Some (TClassDecl c',_,_) -> c == c'
-			| _ -> c == ctx.c.curclass
-		in
-		if not is_local_class then
-			warning ctx WTypingOrder (Printf.sprintf "A macro reads class %s while it is being built" (s_type_path c.cl_path)) p
-	);
+	   built, would depend on typing order: it is a cycle error. *)
+	let is_local_class c = match ctx.c.get_build_infos() with
+		| Some (TClassDecl c',_,_) -> c == c'
+		| _ -> c == ctx.c.curclass
+	in
+	let partially_built_class_read c =
+		if not (is_local_class c) then
+			TypeloadCheck.build_cycle_error_reason "a macro reads" c p
+		else
+			(* its own fields are not built yet: the build macro has them *)
+			raise_typing_error (Printf.sprintf "The fields of %s are read during its own build: use Context.getBuildFields()" (s_type_path c.cl_path)) p
+	in
+	let class_built_by_expansion c =
+		is_local_class c || List.memq c !MacroApi.expansion_built
+	in
+	let field_body_read cf =
+		if List.exists (fun (_,_,cf',_) -> cf' == cf) !TypeloadFields.TypeBinding.fields_being_inferred then
+			raise_typing_error (Printf.sprintf "Cycle detected while typing: a macro reads the body of %s, which is being typed" cf.cf_name) p
+	in
+	let declared_meta_read c =
+		if Define.defined ctx.com.defines Define.MacroMetaCheck then begin
+			let rec has_build_macros c =
+				c.cl_build_header ();
+				Meta.has Meta.Build c.cl_meta
+				|| List.exists (fun (i,_) -> Meta.has Meta.AutoBuild i.cl_meta || has_build_macros i) c.cl_implements
+				|| (match c.cl_super with Some (csup,_) -> Meta.has Meta.AutoBuild csup.cl_meta || has_build_macros csup | None -> false)
+			in
+			if has_build_macros c then
+				warning ctx WTypingOrder (Printf.sprintf "Metadata of %s read before its build; call Context.buildType if build-added metadata is needed" (s_type_path c.cl_path)) p
+		end
+	in
 	let parse_metadata s p =
 		try
 			match ParserEntry.parse_string (ParserConfig.default_config mctx.com.defines) Grammar.parse_meta s null_pos raise_typing_error false with
@@ -471,6 +497,10 @@ let make_macro_api ctx mctx p =
 		MacroApi.get_local_vars = (fun () ->
 			ctx.f.locals;
 		);
+		MacroApi.partially_built_class_read;
+		MacroApi.class_built_by_expansion;
+		MacroApi.field_body_read;
+		MacroApi.declared_meta_read;
 		MacroApi.get_build_fields = (fun() ->
 			match ctx.c.get_build_infos() with
 			| None -> Interp.vnull
@@ -499,7 +529,7 @@ let make_macro_api ctx mctx p =
 				with Not_found ->
 					ctx.com.cs#taint_module mpath DefineType;
 					let mdep = Option.map_default (fun s -> TypeloadModule.load_module ~origin:MDepFromMacro ctx (parse_path s) pos) ctx.m.curmod mdep in
-					let mnew = TypeloadModule.type_module ctx.com ctx.g ~dont_check_path:(has_native_meta) mpath (ctx.com.part_scope.file_keys#generate_virtual mpath ctx.com.part_scope.compilation_step) [tdef,pos] pos in
+					let mnew = TypeloadModule.type_module ctx.com ctx.g ~dont_check_path:(has_native_meta) mpath (ctx.com.part_scope.file_keys#generate_virtual mpath) [tdef,pos] pos in
 					mnew.m_extra.m_kind <- if is_macro then MMacro else MFake;
 					add_defining_dependency mctx mnew mdep;
 					add_dependency mdep mnew MDepFromMacroDefine;
@@ -537,7 +567,7 @@ let make_macro_api ctx mctx p =
 					ignore(TypeloadModule.type_types_into_module ctx.com ctx.g ctx.m.curmod types pos)
 			with Not_found ->
 				ctx.com.cs#taint_module mpath DefineModule;
-				let mnew = TypeloadModule.type_module ctx.com ctx.g mpath (ctx.com.part_scope.file_keys#generate_virtual mpath ctx.com.part_scope.compilation_step) types pos in
+				let mnew = TypeloadModule.type_module ctx.com ctx.g mpath (ctx.com.part_scope.file_keys#generate_virtual mpath) types pos in
 				mnew.m_extra.m_kind <- MFake;
 				add_defining_dependency mctx mnew ctx.m.curmod;
 				add_dependency ctx.m.curmod mnew MDepFromMacroDefine;
@@ -860,7 +890,12 @@ let do_call_macro com api cpath name args p =
 	incr com.request_scope.stats.s_macros_called;
 	let timer_level = Timer.level_from_define com.defines Define.MacroTimes in
 	let f = Interp.call_path (Interp.get_ctx()) ((fst cpath) @ [snd cpath]) name args in
-	let r = macro_timer com.timer_ctx timer_level ["execution";s_type_path cpath ^ "." ^ name] None f api in
+	(* the classes whose build this expansion forces (Context.buildType) *)
+	let old_built = !MacroApi.expansion_built in
+	MacroApi.expansion_built := [];
+	let r = Std.finally (fun () -> MacroApi.expansion_built := old_built) (fun () ->
+		MacroApi.with_current_api api (fun () -> macro_timer com.timer_ctx timer_level ["execution";s_type_path cpath ^ "." ^ name] None f api)
+	) () in
 	if com.verbose then Common.log com ("Exiting macro " ^ s_type_path cpath ^ "." ^ name);
 	r
 

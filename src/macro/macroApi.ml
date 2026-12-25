@@ -50,6 +50,15 @@ type 'value compiler_api = {
 	get_local_using : unit -> tclass list;
 	get_local_vars : unit -> (string, Type.tvar) PMap.t;
 	get_build_fields : unit -> 'value;
+	(* docs/incremental-compilation.md, phase 3: a macro reading a class whose
+	   build is not finished (a cycle error unless it is the class being built),
+	   whether the expansion sees a class's complete metadata, a macro reading
+	   the typed body of a field, and reading the declared metadata of a class
+	   that has build macros (-D macro-meta-check) *)
+	partially_built_class_read : tclass -> unit;
+	class_built_by_expansion : tclass -> bool;
+	field_body_read : tclass_field -> unit;
+	declared_meta_read : tclass -> unit;
 	define_type : 'value -> string option -> unit;
 	define_module : string -> 'value list -> ((string * Globals.pos) list * Ast.import_mode) list -> Ast.type_path list -> unit;
 	module_dependency : string -> string -> unit;
@@ -108,6 +117,10 @@ let null_api () = {
 	get_local_using = (fun () -> die "Macro API accessed after compilation cleanup" __LOC__);
 	get_local_vars = (fun () -> die "Macro API accessed after compilation cleanup" __LOC__);
 	get_build_fields = (fun () -> die "Macro API accessed after compilation cleanup" __LOC__);
+	partially_built_class_read = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
+	class_built_by_expansion = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
+	field_body_read = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
+	declared_meta_read = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	define_type = (fun _ _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	define_module = (fun _ _ _ _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	module_dependency = (fun _ _ -> die "Macro API accessed after compilation cleanup" __LOC__);
@@ -266,9 +279,29 @@ let meta_written m () =
 (* ------------------------------------------------------------------------------------------------------------- *)
 (* Our macro api functor *)
 
-(* Called when a macro reads a class whose build is not finished
-   (instrumentation of order-dependent typing, see WTypingOrder). *)
-let partially_built_class_read_hook : (tclass -> unit) ref = ref (fun _ -> ())
+(* The functions of the API of the running macro expansion used by the
+   encoders (see compiler_api); [with_current_api] installs them. *)
+let current_partially_built_class_read : (tclass -> unit) ref = ref (fun _ -> ())
+let current_class_built_by_expansion : (tclass -> bool) ref = ref (fun _ -> true)
+let current_field_body_read : (tclass_field -> unit) ref = ref (fun _ -> ())
+let current_declared_meta_read : (tclass -> unit) ref = ref (fun _ -> ())
+
+let with_current_api api f =
+	let old = (!current_partially_built_class_read,!current_class_built_by_expansion,!current_field_body_read,!current_declared_meta_read) in
+	current_partially_built_class_read := api.partially_built_class_read;
+	current_class_built_by_expansion := api.class_built_by_expansion;
+	current_field_body_read := api.field_body_read;
+	current_declared_meta_read := api.declared_meta_read;
+	Std.finally (fun () ->
+		let (a,b,c,d) = old in
+		current_partially_built_class_read := a;
+		current_class_built_by_expansion := b;
+		current_field_body_read := c;
+		current_declared_meta_read := d
+	) f ()
+
+(* The classes whose build the running macro expansion forced. *)
+let expansion_built : tclass list ref = ref []
 
 module MacroApiImpl(InterpImpl:InterpApi) = struct
 
@@ -1098,10 +1131,11 @@ let vopt f v = match v with
 	| None -> vnull
 	| Some v -> f v
 
-let encode_meta ?(on_write=(fun () -> ())) m set =
+let encode_meta ?(on_read=(fun () -> ())) ?(on_write=(fun () -> ())) m set =
 	let meta = ref m in
 	encode_obj [
 		"get", vfun0 (fun() ->
+			on_read ();
 			encode_meta_content (!meta)
 		);
 		"add", vfun3 (fun k vl p ->
@@ -1112,6 +1146,7 @@ let encode_meta ?(on_write=(fun () -> ())) m set =
 			vnull
 		);
 		"extract", vfun1 (fun k ->
+			on_read ();
 			let k = Meta.from_string (decode_string k) in
 			encode_and_map_array encode_meta_entry (List.filter (fun (m,_,_) -> m = k) (!meta))
 		);
@@ -1123,13 +1158,18 @@ let encode_meta ?(on_write=(fun () -> ())) m set =
 			vnull
 		);
 		"has", vfun1 (fun k ->
+			on_read ();
 			let k = Meta.from_string (decode_string k) in
 			vbool (List.exists (fun (m,_,_) -> m = k) (!meta));
 		);
 	]
 
-let rec encode_mtype t fields =
+let rec encode_mtype ?meta t fields =
 	let i = t_infos t in
+	let meta = match meta with
+		| Some meta -> meta
+		| None -> encode_meta ~on_write:(meta_written i.mt_module) i.mt_meta (fun m -> i.mt_meta <- m)
+	in
 	encode_obj ([
 		"__t", 	encode_tdecl t;
 		"pack", encode_array (List.map encode_string (fst i.mt_path));
@@ -1137,7 +1177,7 @@ let rec encode_mtype t fields =
 		"pos", encode_pos i.mt_pos;
 		"module", encode_string (s_type_path i.mt_module.m_path);
 		"isPrivate", vbool i.mt_private;
-		"meta", encode_meta ~on_write:(meta_written i.mt_module) i.mt_meta (fun m -> i.mt_meta <- m);
+		"meta", meta;
 		"doc", null encode_string (get_own_doc_opt i.mt_doc);
 		"params", encode_type_params i.mt_params;
 	] @ fields)
@@ -1160,16 +1200,31 @@ and encode_tenum e =
 	]
 
 and encode_tabstract a =
+	(* casts, operators, array access and resolve come from the fields of the
+	   implementation class: reading them builds it *)
+	let members f = encode_lazy (AtomicLazy.from_fun (fun () ->
+		begin match a.a_impl with
+		| Some c ->
+			c.cl_build_header ();
+			begin match c.cl_build() with
+			| Built -> ()
+			| _ -> !current_partially_built_class_read c
+			end
+		| None ->
+			()
+		end;
+		f ()
+	)) in
 	encode_mtype (TAbstractDecl a) [
 		"type", encode_type a.a_this;
 		"impl", (match a.a_impl with None -> vnull | Some c -> encode_clref c);
-		"binops", encode_array (List.map (fun (op,cf) -> encode_obj [ "op",encode_binop op; "field",encode_cfield cf]) a.a_ops);
-		"unops", encode_array (List.map (fun (op,postfix,cf) -> encode_obj [ "op",encode_unop op; "postFix",vbool (match postfix with Postfix -> true | Prefix -> false); "field",encode_cfield cf]) a.a_unops);
-		"from", encode_array ((List.map (fun t -> encode_obj [ "t",encode_type t; "field",vnull]) a.a_from) @ (List.map (fun (t,cf) -> encode_obj [ "t",encode_type t; "field",encode_cfield cf]) a.a_from_field));
-		"to", encode_array ((List.map (fun t -> encode_obj [ "t",encode_type t; "field",vnull]) a.a_to) @ (List.map (fun (t,cf) -> encode_obj [ "t",encode_type t; "field",encode_cfield cf]) a.a_to_field));
-		"array", encode_array (List.map encode_cfield a.a_array);
-		"resolve", (match a.a_read with None -> vnull | Some cf -> encode_cfref cf);
-		"resolveWrite", (match a.a_write with None -> vnull | Some cf -> encode_cfref cf);
+		"binops", members (fun () -> encode_array (List.map (fun (op,cf) -> encode_obj [ "op",encode_binop op; "field",encode_cfield cf]) a.a_ops));
+		"unops", members (fun () -> encode_array (List.map (fun (op,postfix,cf) -> encode_obj [ "op",encode_unop op; "postFix",vbool (match postfix with Postfix -> true | Prefix -> false); "field",encode_cfield cf]) a.a_unops));
+		"from", members (fun () -> encode_array ((List.map (fun t -> encode_obj [ "t",encode_type t; "field",vnull]) a.a_from) @ (List.map (fun (t,cf) -> encode_obj [ "t",encode_type t; "field",encode_cfield cf]) a.a_from_field)));
+		"to", members (fun () -> encode_array ((List.map (fun t -> encode_obj [ "t",encode_type t; "field",vnull]) a.a_to) @ (List.map (fun (t,cf) -> encode_obj [ "t",encode_type t; "field",encode_cfield cf]) a.a_to_field)));
+		"array", members (fun () -> encode_array (List.map encode_cfield a.a_array));
+		"resolve", members (fun () -> match a.a_read with None -> vnull | Some cf -> encode_cfref cf);
+		"resolveWrite", members (fun () -> match a.a_write with None -> vnull | Some cf -> encode_cfref cf);
 	]
 
 and encode_efield f =
@@ -1192,6 +1247,7 @@ and encode_cfield f =
 		"params", encode_type_params f.cf_params;
 		"meta", encode_meta f.cf_meta (fun m -> f.cf_meta <- m);
 		"expr", vfun0 (fun() ->
+			!current_field_body_read f;
 			force_field_body f;
 			(match f.cf_expr with None -> vnull | Some e -> encode_texpr e)
 		);
@@ -1249,11 +1305,32 @@ and encode_class_kind k =
 	encode_enum IClassKind tag pl
 
 and encode_tclass c =
-	begin match protect_typing (fun () -> c.cl_build()) with
-	| Built -> ()
-	| _ -> !partially_built_class_read_hook c
-	end;
-	encode_mtype (TClassDecl c) [
+	(* the header (super class, interfaces, declared metadata) never builds the
+	   class; its members do *)
+	protect_typing c.cl_build_header;
+	let build () =
+		match protect_typing (fun () -> c.cl_build()) with
+		| Built -> ()
+		| _ -> !current_partially_built_class_read c
+	in
+	let on_write = meta_written c.cl_module in
+	let meta = match c.cl_header_meta with
+		| Some declared when not (!current_class_built_by_expansion c) ->
+			(* additions and removals go to the class's metadata as well *)
+			let view = ref declared in
+			encode_meta ~on_read:(fun () -> !current_declared_meta_read c) ~on_write declared (fun m ->
+				let added = List.filter (fun e -> not (List.memq e !view)) m in
+				let removed = List.filter (fun e -> not (List.memq e m)) !view in
+				let update l = added @ List.filter (fun e -> not (List.memq e removed)) l in
+				c.cl_meta <- update c.cl_meta;
+				c.cl_header_meta <- Option.map update c.cl_header_meta;
+				view := m
+			)
+		| _ ->
+			encode_meta ~on_write c.cl_meta (fun m -> c.cl_meta <- m)
+	in
+	let members f = encode_lazy (AtomicLazy.from_fun (fun () -> build (); f ())) in
+	encode_mtype ~meta (TClassDecl c) [
 		"kind", encode_class_kind c.cl_kind;
 		"isExtern", vbool (has_class_flag c CExtern);
 		"exclude", vfun0 (fun() -> add_class_flag c CExcluded; c.cl_init <- None; vnull);
@@ -1265,11 +1342,11 @@ and encode_tclass c =
 			| Some (c,pl) -> encode_obj ["t",encode_clref c;"params",encode_tparams pl]
 		);
 		"interfaces", encode_array (List.map (fun (c,pl) -> encode_obj ["t",encode_clref c;"params",encode_tparams pl]) c.cl_implements);
-		"fields", encode_ref c.cl_ordered_fields (encode_and_map_array encode_cfield) (fun() -> "class fields");
-		"statics", encode_ref c.cl_ordered_statics (encode_and_map_array encode_cfield) (fun() -> "class fields");
-		"constructor", (match c.cl_constructor with None -> vnull | Some cf -> encode_cfref cf);
-		"init", (match TClass.get_cl_init c with None -> vnull | Some e -> encode_texpr e);
-		"overrides", (encode_array (List.map encode_cfref (List.filter (fun cf -> has_class_field_flag cf CfOverride) c.cl_ordered_fields)))
+		"fields", encode_ref () (fun () -> build (); encode_and_map_array encode_cfield c.cl_ordered_fields) (fun() -> "class fields");
+		"statics", encode_ref () (fun () -> build (); encode_and_map_array encode_cfield c.cl_ordered_statics) (fun() -> "class fields");
+		"constructor", members (fun () -> match c.cl_constructor with None -> vnull | Some cf -> encode_cfref cf);
+		"init", members (fun () -> match TClass.get_cl_init c with None -> vnull | Some e -> encode_texpr e);
+		"overrides", members (fun () -> encode_array (List.map encode_cfref (List.filter (fun cf -> has_class_field_flag cf CfOverride) c.cl_ordered_fields)))
 	]
 
 and encode_ttype t =
@@ -2269,6 +2346,29 @@ let macro_api ccom get_api =
 		"follow", vfun2 (fun v once ->
 			let t = decode_type v in
 			encode_type (protect_typing (fun () -> if decode_opt_bool once then follow_once t else follow t))
+		);
+		"build_type", vfun1 (fun v ->
+			let rec loop t = match t with
+				| TInst(c,_) ->
+					c.cl_build_header ();
+					begin match c.cl_build() with
+					| Built -> ()
+					| _ -> !current_partially_built_class_read c
+					end;
+					expansion_built := c :: !expansion_built
+				| TAbstract({a_impl = Some c},_) ->
+					loop (TInst(c,[]))
+				| TType(td,tl) ->
+					loop (apply_typedef td tl)
+				| TMono {tm_type = Some t} ->
+					loop t
+				| TLazy f ->
+					loop (lazy_type f)
+				| _ ->
+					()
+			in
+			protect_typing (fun () -> loop (decode_type v));
+			vnull
 		);
 		"get_build_fields", vfun0 (fun() ->
 			(get_api()).get_build_fields()
