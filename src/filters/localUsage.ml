@@ -26,6 +26,7 @@ type usage =
 	| Declare of tvar
 	| Use of tvar
 	| Assign of tvar
+	| Ref of tvar
 
 let rec local_usage f e =
 	match e.eexpr with
@@ -34,6 +35,8 @@ let rec local_usage f e =
 		f (Assign v)
 	| TUnop ((Increment | Decrement), _, { eexpr = TLocal v }) ->
 		f (Assign v)
+	| TCall ({ eexpr = TIdent "$ref" }, [{ eexpr = TLocal v }]) ->
+		f (Ref v)
 	| TLocal v ->
 		f (Use v)
 	| TVar (v,eo) ->

@@ -155,6 +155,7 @@ let load_local_wrapper ctx =
 
 		object
 			method captured_type t = TInst (cnativearray,[t])
+			method captured_ref_type t = TInst (cnativearray,[t])
 
 			method mk_ref v ve p =
 				match ve with
@@ -174,15 +175,33 @@ let load_local_wrapper ctx =
 				mk (TVar (av,Some earray)) t.tvoid pos
 		end
 	(* default implementation - use haxe array *)
-	| _ ->
+	| platform ->
+		let captured_ref_type = match platform with
+			| Hl ->
+				let a = AtomicLazy.from_fun (fun () ->
+					let m = TypeloadModule.load_module ctx (["hl"],"NativeArray") null_pos in
+					ExtList.List.find_map_exn (function
+						| TAbstractDecl ({ a_path = (["hl"],"NativeArray") } as a) -> Some a
+						| _ -> None
+					) m.m_types
+				) in
+				(fun t -> TAbstract (AtomicLazy.force a,[t]))
+			| _ ->
+				t.tarray
+		in
+		let mk_array t el p = match t with
+			| TAbstract _ -> { (Inline.mk_untyped_call "$amake" p el) with etype = t }
+			| _ -> mk (TArrayDecl el) t p
+		in
 		object
 			method captured_type = t.tarray
+			method captured_ref_type = captured_ref_type
 			method mk_ref v ve p =
-				mk (TArrayDecl (match ve with None -> [] | Some e -> [e])) v.v_type p
+				mk_array v.v_type (match ve with None -> [] | Some e -> [e]) p
 			method mk_ref_access e v =
 				mk (TArray ({ e with etype = v.v_type }, mk (TConst (TInt 0l)) t.tint e.epos)) e.etype e.epos
 			method mk_init av v pos =
-				mk (TVar (av,Some (mk (TArrayDecl [mk (TLocal v) v.v_type pos]) av.v_type pos))) t.tvoid pos
+				mk (TVar (av,Some (mk_array av.v_type [mk (TLocal v) v.v_type pos] pos))) t.tvoid pos
 		end
 
 let load_coro ctx =

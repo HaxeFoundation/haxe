@@ -39,6 +39,8 @@ open LocalUsage
 	}
 *)
 let captured_vars scom impl for_coro e =
+	(* variables whose reference is taken with $ref *)
+	let refs = ref PMap.empty in
 
 	let mk_var v used =
 		let v2 = alloc_var v.v_kind v.v_name (PMap.find v.v_id used) v.v_pos in
@@ -56,6 +58,8 @@ let captured_vars scom impl for_coro e =
 					v, (match ve with None -> None | Some e -> Some (wrap used e))
 			 in
 			{ e with eexpr = TVar (v,ve) }
+		| TCall ({ eexpr = TIdent "$ref" } as e1, [{ eexpr = TLocal v } as e2]) when PMap.mem v.v_id used ->
+			{ e with eexpr = TCall ({ e1 with eexpr = TIdent "$refdata" }, [{ e2 with etype = v.v_type }]) }
 		| TLocal v when PMap.mem v.v_id used ->
 			impl#mk_ref_access e v
 		| TTry (expr,catchs) ->
@@ -77,7 +81,7 @@ let captured_vars scom impl for_coro e =
 			let tmp_used = ref used in
 			let rec browse = function
 				| Block f | Loop f | Function f -> f browse
-				| Use v | Assign v ->
+				| Use v | Assign v | Ref v ->
 					if PMap.mem v.v_id !tmp_used then fused := PMap.add v.v_id v !fused;
 				| Declare v ->
 					tmp_used := PMap.remove v.v_id !tmp_used
@@ -135,7 +139,7 @@ let captured_vars scom impl for_coro e =
 		else
 			let used = PMap.map (fun v ->
 				let vt = v.v_type in
-				v.v_type <- impl#captured_type vt;
+				v.v_type <- if PMap.mem v.v_id !refs then impl#captured_ref_type vt else impl#captured_type vt;
 				add_var_flag v VCaptured;
 				if for_coro then
 					add_var_flag v VCoroCaptured;
@@ -167,7 +171,7 @@ let captured_vars scom impl for_coro e =
 					decr depth;
 				| Declare v ->
 					if in_loop then vars := PMap.add v.v_id !depth !vars;
-				| Use v | Assign v ->
+				| Use v | Assign v | Ref v ->
 					try
 						let d = PMap.find v.v_id !vars in
 						if d <> !depth then used := PMap.add v.v_id v !used;
@@ -244,6 +248,9 @@ let captured_vars scom impl for_coro e =
 				else
 					check_loop_var v true
 			with Not_found -> ())
+		| Ref v ->
+			refs := PMap.add v.v_id () !refs;
+			collect_vars (Assign v)
 		in
 		local_usage collect_vars e;
 
