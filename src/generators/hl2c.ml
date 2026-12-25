@@ -858,12 +858,17 @@ let generate_function gctx ctx f =
 			else
 				sexpr "%s = %ld" (reg r) code.ints.(idx)
 		| OFloat (r,idx) ->
-			let fstr = sprintf "%.19g" code.floats.(idx) in
-			let fstr = (if String.contains fstr '.' || String.contains fstr 'e' then fstr else fstr ^ ".") in
-			(match rtype r with
-			| HF32 -> sexpr "%s = %sf" (reg r) fstr
-			| _ -> sexpr "%s = %s" (reg r) fstr
-			);
+			let f = code.floats.(idx) in
+			let is_single = rtype r = HF32 in
+			let fstr = (match classify_float (if is_single then Int32.float_of_bits (Int32.bits_of_float f) else f) with
+				| FP_nan -> "NAN"
+				| FP_infinite -> if f > 0. then "INFINITY" else "-INFINITY"
+				| _ ->
+					let fstr = sprintf "%.19g" f in
+					let fstr = (if String.contains fstr '.' || String.contains fstr 'e' then fstr else fstr ^ ".") in
+					if is_single then fstr ^ "f" else fstr
+			) in
+			sexpr "%s = %s" (reg r) fstr
 		| OBool (r,b) ->
 			sexpr "%s = %s" (reg r) (if b then "true" else "false")
 		| OBytes (r,idx) ->

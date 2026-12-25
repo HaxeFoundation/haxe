@@ -164,6 +164,18 @@ class TestHL extends Test {
 		eq(2, i);
 	}
 
+	public function testInfiniteConstants() {
+		var pos = 1e400;
+		var neg = -1e400;
+		eq(Math.POSITIVE_INFINITY, pos);
+		eq(Math.NEGATIVE_INFINITY, neg);
+		// finite as a double, but not as a single
+		var pos : Single = 1e39;
+		var neg : Single = -1e39;
+		eq(Math.POSITIVE_INFINITY, (pos : Float));
+		eq(Math.NEGATIVE_INFINITY, (neg : Float));
+	}
+
 	#if !hl_legacy32
 	public function testNumberCompare() {
 		var num = new Numbers(); // prevent @:analyzer(ignore)
