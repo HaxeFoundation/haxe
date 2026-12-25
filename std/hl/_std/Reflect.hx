@@ -83,7 +83,7 @@ class Reflect {
 		return hl.Api.callMethod(func, a);
 	}
 
-	@:hlNative("std", "obj_fields") static function getObjectFields(v:Dynamic):hl.NativeArray<hl.Bytes> {
+	@:hlNative("std", "obj_fields") @:hlNoStore static function getObjectFields(v:Dynamic):hl.NativeArray<hl.Bytes> {
 		return null;
 	}
 
@@ -99,11 +99,13 @@ class Reflect {
 	}
 
 	@:hlNative("std", "dyn_compare")
+	@:hlNoStore
 	public static function compare<T>(a:T, b:T):Int {
 		return 0;
 	}
 
 	@:hlNative("std", "fun_compare")
+	@:hlNoStore
 	public static function compareMethods(f1:Dynamic, f2:Dynamic):Bool {
 		return false;
 	}
@@ -126,6 +128,7 @@ class Reflect {
 	}
 
 	@:hlNative("std", "obj_copy")
+	@:hlNoStore
 	public static function copy<T>(o:Null<T>):Null<T> {
 		return null;
 	}

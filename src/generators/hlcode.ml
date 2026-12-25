@@ -214,6 +214,8 @@ type opcode =
 	| OPrefetch of reg * field index * int
 	| OAsm of int * int * reg
 	| OCatch of global
+	(* same as ONew / OMakeEnum / OEnumAlloc / OInstanceClosure / OToDyn depending on the register type, with an allocation that doesn't outlive the function *)
+	| OStackAlloc of reg * int * reg list
 
 type fundecl = {
 	fpath : string * string;
@@ -345,6 +347,19 @@ let is_dynamic t =
 	match t with
 	| HDyn | HFun _ | HObj _ | HArray _ | HVirtual _ | HDynObj | HNull _ | HEnum _ -> true
 	| _ -> false
+
+(*
+	the opcode allocating on the heap the same value as an [OStackAlloc], other opcodes are unchanged
+*)
+let heap_alloc regs = function
+	| OStackAlloc (r,i,args) ->
+		(match regs.(r), args with
+		| HEnum _, [] -> OEnumAlloc (r,i)
+		| HEnum _, _ -> OMakeEnum (r,i,args)
+		| HFun _, [v] -> OInstanceClosure (r,i,v)
+		| _, [v] -> OToDyn (r,v)
+		| _ -> ONew r)
+	| op -> op
 
 let rec tsame_rec seen t1 t2 =
 	if t1 == t2 then true else
@@ -795,6 +810,7 @@ let ostr fstr o =
 			Printf.sprintf "asm[%d] %d%s" mode value (if reg = 0 then "" else ", " ^ string_of_int (reg-1))
 		)
 	| OCatch g -> Printf.sprintf "catch %d" g
+	| OStackAlloc (r,i,rl) -> Printf.sprintf "stackalloc %d, %d(%s)" r i (String.concat "," (List.map string_of_int rl))
 
 let fundecl_name f = if snd f.fpath = "" then "fun$" ^ (string_of_int f.findex) else (fst f.fpath) ^ "." ^ (snd f.fpath)
 

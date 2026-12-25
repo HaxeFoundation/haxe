@@ -3892,6 +3892,33 @@ let add_native ctx c f lib name =
 	));
 	DynArray.add ctx.cur.g_natives fid
 
+(* the functions having a [@:hlNoStore], see Hlescape *)
+let get_no_store com =
+	let ns = { Hlescape.ns_natives = Hashtbl.create 0; ns_functions = Hashtbl.create 0 } in
+	let add c static f names =
+		let args = match follow f.cf_type with TFun (args,_) -> List.map (fun (n,_,_) -> n) args | _ -> [] in
+		let args = if static then args else "this" :: args in
+		let is_listed n = names = [] || List.exists (function (EConst (Ident n2),_) -> n = n2 | _ -> false) names in
+		let rec loop = function
+			| (Meta.HlNative,[(EConst(String(lib,_)),_);(EConst(String(name,_)),_)],_) :: _ -> ns.ns_natives, (lib,name)
+			| (Meta.HlNative,[(EConst(String(lib,_)),_)],_) :: _ -> ns.ns_natives, (lib,f.cf_name)
+			| (Meta.HlNative,_,_) :: _ -> ns.ns_natives, ("std",f.cf_name)
+			| _ :: l -> loop l
+			| [] -> ns.ns_functions, (s_type_path c.cl_path,f.cf_name)
+		in
+		let h, key = loop f.cf_meta in
+		Hashtbl.replace h key (Array.of_list (List.map is_listed args))
+	in
+	List.iter (function
+		| TClassDecl c ->
+			let check static f = List.iter (fun (m,names,_) -> if m = Meta.HlNoStore then add c static f names) f.cf_meta in
+			List.iter (check true) c.cl_ordered_statics;
+			List.iter (check false) c.cl_ordered_fields;
+			Option.may (check false) c.cl_constructor
+		| _ -> ()
+	) com.types;
+	ns
+
 let generate_static ctx c f =
 	match f.cf_kind with
 	| Var _ ->
@@ -4919,7 +4946,7 @@ let write_code ?timer ?pool ch code debug =
 			write_index b;
 			write_index c;
 			write_index d;
-		| OCallN (r,f,rl) | OCallClosure (r,f,rl) | OCallMethod (r,f,rl) | OCallThis (r,f,rl) | OMakeEnum (r,f,rl) ->
+		| OCallN (r,f,rl) | OCallClosure (r,f,rl) | OCallMethod (r,f,rl) | OCallThis (r,f,rl) | OMakeEnum (r,f,rl) | OStackAlloc (r,f,rl) ->
 			byte oid;
 			write_index r;
 			write_index f;
@@ -5467,7 +5494,13 @@ let generate_code ?(sequential=false) com =
 	let all = Array.of_list (class_objects @ [entry_object]) in
 	let code, gnames = link ctx all enum_objects entry in
 	t();
-	code, gnames
+	if ctx.optimize && ctx.hl2 && not (Gctx.raw_defined com "hl_no_stack_alloc") then begin
+		let t = timer ["generate";"hl";"escape"] in
+		let code = Parallel.run_with_pool com.pool (fun pool -> Hlescape.optimize pool (get_no_store com) code) in
+		t();
+		code, gnames
+	end else
+		code, gnames
 
 let make_context_sign com =
 	let mhash = Hashtbl.create 0 in

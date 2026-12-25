@@ -83,6 +83,7 @@ function main() {
 		#end
 		#if hl
 		new TestHL(),
+		new TestHLStackAlloc(),
 		#end
 		#if php
 		new TestPhp(),

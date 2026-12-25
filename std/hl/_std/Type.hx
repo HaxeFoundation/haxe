@@ -275,6 +275,7 @@ class Type {
 	}
 
 	@:hlNative("std", "type_enum_eq")
+	@:hlNoStore
 	public static function enumEq<T:EnumValue>(a:T, b:T):Bool {
 		return false;
 	}
@@ -285,6 +286,7 @@ class Type {
 	}
 
 	@:hlNative("std", "enum_parameters")
+	@:hlNoStore
 	static function _enumParameters(e:EnumValue):hl.NativeArray<Dynamic> {
 		return null;
 	}

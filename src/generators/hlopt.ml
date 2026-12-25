@@ -152,7 +152,7 @@ let opcode_fx frw op =
 		write d;
 	| OType (d,_) | OEnumAlloc (d,_) ->
 		write d
-	| OMakeEnum (d,_,rl) ->
+	| OMakeEnum (d,_,rl) | OStackAlloc (d,_,rl) ->
 		List.iter read rl;
 		write d
 	| OSetEnumField (a,_,b) ->
@@ -433,6 +433,9 @@ let opcode_map read write op =
 	| OMakeEnum (d,e,rl) ->
 		let rl = List.map read rl in
 		OMakeEnum (write d, e, rl)
+	| OStackAlloc (d,i,rl) ->
+		let rl = List.map read rl in
+		OStackAlloc (write d, i, rl)
 	| OSetEnumField (a,f,b) ->
 		OSetEnumField (read a, f, read b)
 	| OAssert _ ->

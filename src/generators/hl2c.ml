@@ -128,6 +128,9 @@ let tname str =
 	let n = String.concat "__" (ExtString.String.nsplit str ".") in
 	ident n
 
+let struct_name p =
+	tname ("_" ^ p.pname)
+
 let is_gc_ptr = function
 	| HVoid | HUI8 | HUI16 | HI32 | HI64 | HF32 | HF64 | HBool | HType | HRef _ | HMethod _ | HPacked _ | HGUID -> false
 	| HBytes | HDyn | HFun _ | HObj _ | HArray _ | HVirtual _ | HDynObj | HAbstract _ | HEnum _ | HNull _ | HStruct _ -> true
@@ -158,9 +161,10 @@ let rec ctype_no_ptr = function
 	| HEnum _ -> "venum",1
 	| HNull _ -> "vdynamic",1
 	| HMethod _ -> "void",1
-	| HPacked t ->
-		let name,v = ctype_no_ptr t in
-		"struct _" ^ name, v
+	| HPacked (HObj p | HStruct p) ->
+		"struct " ^ struct_name p, 0
+	| HPacked _ ->
+		Globals.die "" __LOC__
 	| HGUID -> "int64", 0
 
 let ctype t =
@@ -720,7 +724,7 @@ let generate_function gctx ctx f =
 
 	let trap_depth = ref 0 in
 	let max_trap_depth = ref 0 in
-	Array.iter (fun op ->
+	Array.iteri (fun i op ->
 		match op with
 		| OTrap _ ->
 			incr trap_depth;
@@ -731,6 +735,16 @@ let generate_function gctx ctx f =
 			let ft = gctx.ftable.(fid) in
 			sexpr "static vclosure cl$%d = { %s, %s, 0 }" (!cl_id) (type_value ctx (HFun (ft.fe_args,ft.fe_ret))) (funname fid);
 			incr cl_id;
+		| OStackAlloc (r, index, args) ->
+			let t = rtype r in
+			let ct, count = (match t, args with
+			| (HObj p | HStruct p), _ -> "struct " ^ struct_name p, ""
+			| HVirtual v, _ -> "void", sprintf "[HL_STACK_VIRTUAL_SIZE(%d)]" (Array.length v.vfields)
+			| HEnum e, _ -> enum_constr_type gctx ctx e index, ""
+			| HFun _, _ -> "vclosure", ""
+			| _ -> "vdynamic", "")
+			in
+			sexpr "%s %sstack$%d%s" ct (if count = "" then "" else "*") i count
 		| _ ->
 			()
 	) f.code;
@@ -1161,6 +1175,29 @@ let generate_function gctx ctx f =
 			sexpr "UNSUPPORTED ASM OPCODE";
 		| OCatch _ ->
 			()
+		| OStackAlloc (r,index,args) ->
+			let stack = sprintf "stack$%d" i in
+			let t = rtype r in
+			(match t, args with
+			| (HObj _ | HStruct _), _ ->
+				sexpr "%s = (%s)hl_stack_obj(&%s,sizeof(%s),%s)" (reg r) (ctype t) stack stack (type_value ctx t)
+			| HVirtual _, _ ->
+				sexpr "%s = hl_stack_virtual(%s,%s)" (reg r) stack (type_value ctx t)
+			| HEnum e, _ ->
+				let _,_,tl = e.efields.(index) in
+				(* the arguments can use the register we write *)
+				sexpr "hl_stack_enum(&%s,sizeof(%s),%s,%d)" stack stack (type_value ctx t) index;
+				list_iteri (fun k v -> sexpr "%s.p%d = %s" stack k (rcast v tl.(k))) args;
+				sexpr "%s = (%s)&%s" (reg r) (ctype t) stack
+			| HFun _, [v] ->
+				let ft = gctx.ftable.(index) in
+				sexpr "%s = hl_stack_closure(&%s,%s,%s,%s)" (reg r) stack (type_value ctx (HFun (ft.fe_args,ft.fe_ret))) (funname index) (reg v)
+			| _, [v] ->
+				sexpr "%s.t = %s" stack (type_value ctx (rtype v));
+				sexpr "%s.%s = %s" stack (dyn_value_field (rtype v)) (reg v);
+				sexpr "%s = &%s" (reg r) stack
+			| _ ->
+				Globals.die "" __LOC__)
 	) f.code;
 	flush_options (Array.length f.code);
 	unblock();
@@ -1341,7 +1378,7 @@ let make_function_table code =
 			Globals.die "" __LOC__);
 		ft.fe_decl <- Some f;
 		Array.iter (fun op ->
-			match op with
+			match heap_alloc f.regs op with
 			| OCall0 (_,fid)
 			| OCall1 (_,fid,_)
 			| OCall2 (_,fid,_,_)
@@ -1492,7 +1529,7 @@ let generate_module_types gctx ctx m =
 		match t with
 		| HObj o | HStruct o ->
 			let name = tname o.pname in
-			let td_name = tname ("_" ^ o.pname) in
+			let td_name = struct_name o in
 			ctx.defined_types <- PMap.add t () ctx.defined_types;
 			define ctx (sprintf "typedef struct %s *%s;" td_name name);
 		| _ -> ()
@@ -1501,7 +1538,7 @@ let generate_module_types gctx ctx m =
 	List.iter (fun t ->
 		match t with
 		| HObj op | HStruct op ->
-			let name = tname ("_" ^ op.pname) in
+			let name = struct_name op in
 			line ("struct " ^ name ^ " {");
 			block ctx;
 			let rec loop o =
