@@ -187,7 +187,55 @@ let package_directory_changed sctx com dir =
 		Hashtbl.add sctx.package_directories (sign,dir) changed;
 		changed
 
-(* The file a lookup of module [path] finds, "" if none (query graph, phase 6). *)
+(* The file a lookup of module [path] finds, "" if none (query graph). *)
+(* Phase 6: a body that the previous compilation typed, of a module typed
+   again, is kept when its computation is still valid. *)
+let () = DepRecord.reuse_body := (fun c cf ->
+	match !NodeGraph.current with
+	| Some (sign,v,memo) when c.cl_module.m_extra.m_sign = sign && not (TFingerprint.has_inline_body c cf) ->
+		(* the positions of the expression are still right: in the field, which
+		   did not move, or in a file that did not change *)
+		let positions_kept e old_pos =
+			let file = old_pos.pfile and pmin = old_pos.pmin and pmax = old_pos.pmax in
+			cf.cf_pos.pfile = file && cf.cf_pos.pmin = pmin && cf.cf_pos.pmax = pmax &&
+			let same = Hashtbl.create 4 in
+			let rec loop e =
+				let p = e.epos in
+				let f = p.pfile in
+				if f = file then begin
+					if p.pmin < pmin || p.pmax > pmax then raise Exit
+				end else if not (Hashtbl.mem same f) then begin
+					match Hashtbl.find_opt NodeGraph.lexer_files f, (try Some (ThreadSafeHashtbl.find Lexer.all_files f) with Not_found -> None) with
+					| Some lf, Some lf' when lf == lf' -> Hashtbl.add same f ()
+					| _ -> if f <> null_pos.pfile then raise Exit
+				end;
+				Type.iter loop e
+			in
+			try loop e; true with Exit -> false
+		in
+		begin match Graft.old_body c cf with
+		| Some (e,old_pos,_) when not (positions_kept e old_pos) -> ignore e; None
+		| None -> None
+		| Some (e,_,unoptimized) ->
+			let key = DepRecord.field_key c cf ^ "\tbody" in
+			match Hashtbl.find_opt v.NodeGraph.v_graph.NodeGraph.nodes key with
+			| None -> None
+			| Some n ->
+				match Mutex.protect NodeGraph.reuse_mutex (fun () -> NodeGraph.reusable v memo n) with
+				| None -> None
+				| Some paths ->
+					cf.cf_expr <- Some e;
+					(* the typed body, which inlining reads (an inline call of a
+					   method that is not inline keeps it at the first inlining) *)
+					if unoptimized <> None then cf.cf_expr_unoptimized <- unoptimized;
+					add_class_field_flag cf CfPostProcessed;
+					Mutex.protect DepRecord.mutex (fun () -> DepRecord.reused := key :: !DepRecord.reused);
+					Some paths
+		end
+	| _ ->
+		None
+)
+
 let resolve_for_graph com path =
 	try Path.get_full_path (TypeloadParse.resolve_module_file com path (ref (fst path)) null_pos).ClassPaths.file
 	with _ -> ""
@@ -298,6 +346,18 @@ let check_module sctx com m_path m_extra p =
 			v_assume = not !NodeGraph.no_assumptions && !NodeGraph.attempts < 3 && com.display.dms_kind = DMNone;
 		}
 	) graph in
+	(* for the bodies kept while typing: a module is valid when this
+	   compilation found it valid, without checking it again from there *)
+	Option.may (fun v ->
+		let checked sign path =
+			try
+				let m_extra = (com.cs#get_context sign)#find_module_extra path in
+				m_extra.m_checked = start_mark && m_extra.m_cache_state = MSGood
+			with Not_found ->
+				false
+		in
+		NodeGraph.current := Some (own_sign,{ v with NodeGraph.v_module_valid = checked own_sign; v_macro_module_valid = checked },Hashtbl.create 0)
+	) validation;
 	let rec check m_path m_extra =
 		let check_module_path () =
 			match m_extra.m_kind with

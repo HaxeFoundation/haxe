@@ -129,6 +129,15 @@ let reduce_control_flow scom e = match e.eexpr with
 	| _ ->
 		e
 
+(* The body of [cf] to inline once typing is done. The one of a field typed by a
+   previous compilation went through all the filters: its typed body goes
+   through the ones that precede inlining, as when it was typed. *)
+let body_to_inline scom cf = match cf.cf_expr_unoptimized with
+	| Some e when has_class_field_flag cf CfPostProcessed ->
+		Some (SafeFilters.fix_return_dynamic_from_void_function scom (AbstractCast.handle_abstract_casts scom e))
+	| _ ->
+		cf.cf_expr
+
 let rec reduce_loop (scom : SafeCom.t) stack e =
 	let e = Type.map_expr (reduce_loop scom stack) e in
 	let reduce_expr = Sanitize.reduce_expr in
@@ -146,7 +155,7 @@ let rec reduce_loop (scom : SafeCom.t) stack e =
 					reduce_expr scom e
 				end;
 			| {eexpr = TField(ef,(FStatic(cl,cf) | FInstance(cl,_,cf)))} when SafeCom.needs_inline scom (Some cl) cf && not (rec_stack_memq cf stack) ->
-				begin match cf.cf_expr with
+				begin match body_to_inline scom cf with
 				| Some {eexpr = TFunction tf} ->
 					let config = inline_config (Some cl) cf el e.etype in
 					let rt = (match Abstract.follow_with_abstracts e1.etype with TFun (_,rt) -> rt | _ -> die "" __LOC__) in

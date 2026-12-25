@@ -488,11 +488,13 @@ let run com ectx before_destruction =
 					| None -> ()
 				end;
 				(* Save cf_expr_unoptimized early: We want to inline with the original expression
-				   on the next compilation. *)
+				   on the next compilation. The filters change the variables of the other one. *)
 				if not cached then begin
 					let field cf = match cf.cf_expr,cf.cf_expr_unoptimized with
 						| Some e,None when might_need_cf_unoptimized cls cf ->
-							cf.cf_expr_unoptimized <- Some e
+							cf.cf_expr_unoptimized <- Some (Texpr.duplicate_tvars e_identity e)
+						| Some e,Some e' when e == e' ->
+							cf.cf_expr_unoptimized <- Some (Texpr.duplicate_tvars e_identity e)
 						| _ ->
 							()
 					in

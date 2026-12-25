@@ -885,7 +885,10 @@ module TypeBinding = struct
 				display_error ctx.com (Printf.sprintf "The type of %s is not fully inferred (%s), add a type annotation" cf.cf_name (s_type (print_context()) cf.cf_type)) cf.cf_name_pos
 		end
 
-	let bind_type ctx cctx fctx cf r p =
+	(* [reused] runs instead of the typing of the body when the body of the
+	   previous compilation is kept: the effects of the typing on the field
+	   that are not in the body *)
+	let bind_type ?(reused=(fun () -> ())) ctx cctx fctx cf r p =
 		let c = cctx.tclass in
 		let force_macro display =
 			(* force macro system loading of this class in order to get completion *)
@@ -917,12 +920,23 @@ module TypeBinding = struct
 				let body_needed = fctx.is_inline || fctx.is_generic in
 				(* a generic field's body is read by its instances, created by other bodies *)
 				let is_sig = fctx.is_inline || not (is_full_type cf.cf_type) in
-				if body_needed || is_sig then
-					cf.cf_type <- TLazy r
-				else
+				if body_needed || is_sig then begin
+					cf.cf_type <- TLazy r;
+					cctx.delayed_expr <- (ctx,cf,Some r,is_sig) :: cctx.delayed_expr
+				end else match (if has_class_field_flag cf CfOverload || fctx.field_kind = CfrInit then None else !DepRecord.reuse_body c cf) with
+				| Some paths ->
+					(* the body typed by the previous compilation is still valid: the module
+					   depends on what it read *)
+					schedule ctx.g StageBodies (fun () ->
+						reused ();
+						List.iter (fun path ->
+							try add_dependency ctx.m.curmod (ctx.g.do_load_module ctx path p) MDepFromTyping with _ -> ()
+						) paths
+					)
+				| None ->
 					(* the domain typing it claimed it: no need to lock *)
 					set_pending_body cf (fun () -> ignore(force_lazy_unlocked r));
-				cctx.delayed_expr <- (ctx,cf,Some r,is_sig) :: cctx.delayed_expr;
+					cctx.delayed_expr <- (ctx,cf,Some r,is_sig) :: cctx.delayed_expr
 			end
 		end else if ctx.com.display.dms_force_macro_typing && fctx.is_macro && not ctx.com.is_macro_context then
 			force_macro true
@@ -1098,6 +1112,18 @@ module TypeBinding = struct
 	let bind_method ctx_f cctx fctx fmode cf t args ret e function_mode p =
 		let c = cctx.tclass in
 		let ctx = TyperManager.clone_for_expr ctx_f fmode function_mode in
+		(* the override check sets [CfOverride] on the implementation of an abstract method *)
+		let check_overriding ctx = match fctx.field_kind with
+			| CfrMember -> TypeloadCheck.check_overriding ctx c cf
+			| _ -> TypeloadCheck.NothingToDo
+		in
+		let check_override = function
+			| TypeloadCheck.NothingToDo -> ()
+			| TypeloadCheck.NormalOverride rctx ->
+				TypeloadCheck.check_override_field ctx cf.cf_name_pos rctx
+			| TypeloadCheck.OverloadOverride f ->
+				f ()
+		in
 		let bind () =
 			incr ctx_f.com.request_scope.stats.s_methods_typed;
 			if ctx.com.verbose then Common.log ctx.com ("Typing " ^ (if ctx.com.is_macro_context then "macro " else "") ^ s_type_path c.cl_path ^ "." ^ cf.cf_name);
@@ -1109,17 +1135,8 @@ module TypeBinding = struct
 					cf.cf_type <- t
 				| _ ->
 					if Meta.has Meta.DisplayOverride cf.cf_meta then DisplayEmitter.check_field_modifiers ctx c cf fctx.override fctx.display_modifier;
-					let check_result = match fctx.field_kind with
-						| CfrMember -> TypeloadCheck.check_overriding ctx c cf
-						| _ -> NothingToDo
-					in
-					let f_check () = match check_result with
-						| NothingToDo -> ()
-						| NormalOverride rctx ->
-							TypeloadCheck.check_override_field ctx cf.cf_name_pos rctx
-						| OverloadOverride f ->
-							f ()
-					in
+					let check_result = check_overriding ctx in
+					let f_check () = check_override check_result in
 					let e = TypeloadFunction.type_function ctx args ret e fctx.is_display_field p in
 					f_check();
 					(match check_result with
@@ -1160,7 +1177,7 @@ module TypeBinding = struct
 			)
 		) "type_fun" in
 		self := Some r;
-		bind_type ctx cctx fctx cf r p
+		bind_type ~reused:(fun () -> check_override (check_overriding ctx)) ctx cctx fctx cf r p
 end
 
 let load_variable_type_hint ctx fctx eo p = function
