@@ -413,7 +413,7 @@ module TypeLevel = struct
 				fl
 			| None ->
 				header_checks := Some [];
-				let fl = Query.run header_query (fun () -> TypeloadCheck.Inheritance.set_heritance ctx_c c herits p) in
+				let fl = Query.run header_query (fun () -> DepRecord.with_consumer (DepRecord.type_key c.cl_path) "header" c.cl_module (DepRecord.type_decl c) c.cl_pos (fun () -> TypeloadCheck.Inheritance.set_heritance ctx_c c herits p)) in
 				header_checks := Some fl;
 				c.cl_header_meta <- Some c.cl_meta;
 				c.cl_build_header <- TAccess.header_done;
@@ -424,7 +424,7 @@ module TypeLevel = struct
 		let build() =
 			c.cl_build <- (fun()-> Building [c]);
 			TAccess.build_started c;
-			let r = Query.run members_query (fun () ->
+			let r = Query.run members_query (fun () -> DepRecord.with_consumer (DepRecord.type_key c.cl_path) "members" c.cl_module (DepRecord.type_decl c) c.cl_pos @@ fun () ->
 				try
 					let fl = header () in
 					List.iter (fun f -> f()) fl;
@@ -447,7 +447,7 @@ module TypeLevel = struct
 		in
 		c.cl_build <- build;
 		TAccess.not_ready := List.filter (fun c' -> c' != c) !TAccess.not_ready;
-		add_parallel_unit ctx_m.g StageTypes ctx_m.m.curmod (fun() -> ignore((TAccess.build c)));
+		add_parallel_unit ctx_m.g StageTypes ctx_m.m.curmod (fun() -> ignore((TAccess.build_header c)));
 		if Meta.has Meta.InheritDoc c.cl_meta then
 			Queue.push (fun() -> InheritDoc.build_class_doc ctx_m c) cctx.connections;
 		if (ctx_m.com.platform = Jvm) && not (has_class_flag c CExtern) then
@@ -724,7 +724,7 @@ let make_curmod com g m =
 *)
 let type_types_into_module com g m tdecls p =
 	let ctx_m = TyperManager.clone_for_module g.root_typer (make_curmod com g m) in
-	let imports_and_usings,decls = ModuleLevel.create_module_types ctx_m m tdecls p in
+	let imports_and_usings,decls = DepRecord.untracked (fun () -> ModuleLevel.create_module_types ctx_m m tdecls p) in
 	ModuleLevel.init_type_params ctx_m decls;
 	List.iter (TypeLevel.init_imports_or_using ctx_m) imports_and_usings;
 	(* setup module types *)
@@ -845,6 +845,9 @@ and load_module' com g m p =
 		(* Check cache *)
 		match !TypeloadCacheHook.type_module_hook com (schedule g) m p with
 		| GoodModule m ->
+			let mine,others = List.partition (fun (com',_) -> com' == com) !TypeloadCacheHook.dirty_dependencies in
+			TypeloadCacheHook.dirty_dependencies := others;
+			List.iter (fun (_,path) -> ignore(load_module' com g path p)) (List.rev mine);
 			Atomic.set m.m_extra.m_ready true;
 			m
 		| NoModule | BadModule _ -> try
@@ -862,6 +865,8 @@ and load_module' com g m p =
 					| Some r -> r
 					| None -> TypeloadParse.parse_module com m p
 				in
+				if Common.defined com Define.DumpFingerprints && not com.is_macro_context then
+					TypeloadParse.record_decl_fingerprints rfile.file decls;
 				rfile.file,decls,warnings,digest
 			with Not_found ->
 				(* Nothing to parse, try loading extern type *)
@@ -916,6 +921,8 @@ let load_module_now origin ctx m p =
 		)
 
 let load_module ?(origin:module_dep_origin = MDepFromTyping) ctx m p =
+	(* what the lookup finds (or not) *)
+	DepRecord.record_lookup m;
 	try
 		load_module_now origin ctx m p
 	with Error { err_message = Module_not_found _ } when Claims.is_speculating () ->

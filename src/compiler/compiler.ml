@@ -268,6 +268,11 @@ let check_defines com =
 (** Creates the typer context and types [classes] into it. *)
 let do_type com mctx actx display_file_dot_path =
 	let cs = com.cs in
+	(* the dependencies are dumped with the fingerprints, and kept by the
+	   compilation server *)
+	DepRecord.reset ();
+	DepRecord.enabled := Common.defined com Define.DumpFingerprints || (com.sctx.is_server && Sys.getenv_opt "HAXE_RECORD" <> Some "off");
+	TypeloadParse.record_fingerprints := !DepRecord.enabled;
 	CommonCache.maybe_add_context_sign cs com "before_init_macros";
 	enter_stage com CInitMacrosStart;
 	ServerMessage.compiler_stage com;
@@ -367,7 +372,16 @@ let compile com actx sctx =
 		if actx.cmds = [] && not actx.did_something then actx.raise_usage();
 	end else begin
 		(* Actual compilation starts here *)
-		let (tctx,display_file_dot_path) = Timer.time com.timer_ctx ["typing"] (do_type com mctx actx) display_file_dot_path in
+		let (tctx,display_file_dot_path) = try
+			Timer.time com.timer_ctx ["typing"] (do_type com mctx actx) display_file_dot_path
+		with e when e != NodeGraph.Retry ->
+			ServerCache.retry_if_assumed com;
+			raise e
+		in
+		(* also when typing reported errors, which stop the compilation here *)
+		FingerprintDump.maybe_dump com;
+		ServerCache.store_graph com;
+		DepRecord.reset ();
 		if DisplayProcessing.handle_display_after_typing com tctx display_file_dot_path then raise CompilerMessage.Abort;
 		let ectx = ExceptionInit.create_exception_context tctx in
 		finalize_typing com tctx;
@@ -452,7 +466,7 @@ with
 		error com ("Error: No completion point was found") null_pos
 	| DisplayException.DisplayException dex ->
 		DisplayOutput.handle_display_exception com dex
-	| CompilerMessage.Abort | Out_of_memory | EvalTypes.Sys_exit _ | Hlinterp.Sys_exit _ | DisplayJson.JsonCompleted as exc ->
+	| CompilerMessage.Abort | Out_of_memory | EvalTypes.Sys_exit _ | Hlinterp.Sys_exit _ | DisplayJson.JsonCompleted | NodeGraph.Retry as exc ->
 		(* We don't want these to be caught by the catchall below *)
 		raise exc
 	| e when (try Sys.getenv "OCAMLRUNPARAM" <> "b" with _ -> true) && not Helper.is_debug_run ->

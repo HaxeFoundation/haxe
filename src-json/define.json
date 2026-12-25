@@ -159,6 +159,13 @@
 		"doc": "Dump the classes dependencies in a dump subdirectory."
 	},
 	{
+		"name": "DumpFingerprints",
+		"define": "dump-fingerprints",
+		"signatureNeutral": true,
+		"doc": "Write the fingerprints of the typed entities and of the parsed declarations to a file, after typing.",
+		"params": ["file"]
+	},
+	{
 		"name": "DumpIgnoreVarIds",
 		"define": "dump-ignore-var-ids",
 		"signatureNeutral": true,

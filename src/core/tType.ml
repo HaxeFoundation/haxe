@@ -46,6 +46,8 @@ type module_skip_reason =
 	| FileChanged of string
 	| Shadowed of string
 	| LibraryChanged
+	(* what a computation of the module read changed *)
+	| ReadChanged of string
 
 type module_cache_state =
 	| MSGood
@@ -547,10 +549,11 @@ type flag_tclass_field =
 	| CfAbstractConstructor
 	| CfNoExpr (* Marker for abstract fields which have no expression *)
 	| CfStructurallyUsed (* Set by the typer when the field unifies with a structure *)
+	| CfInheritedConstructor (* A constructor generated to call the super class's one (see TypeloadFunction.add_constructor). *)
 
 (* Order has to match declaration for printing*)
 let flag_tclass_field_names = [
-	"CfPublic";"CfStatic";"CfExtern";"CfFinal";"CfModifiesThis";"CfOverride";"CfAbstract";"CfOverload";"CfImpl";"CfEnum";"CfGeneric";"CfDefault";"CfPostProcessed";"CfUsed";"CfMaybeUsed";"CfNoLookup";"CfAbstractConstructor";"CfNoExpr";"CfStructurallyUsed"
+	"CfPublic";"CfStatic";"CfExtern";"CfFinal";"CfModifiesThis";"CfOverride";"CfAbstract";"CfOverload";"CfImpl";"CfEnum";"CfGeneric";"CfDefault";"CfPostProcessed";"CfUsed";"CfMaybeUsed";"CfNoLookup";"CfAbstractConstructor";"CfNoExpr";"CfStructurallyUsed";"CfInheritedConstructor"
 ]
 
 type flag_tenum =

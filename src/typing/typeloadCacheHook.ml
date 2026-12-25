@@ -9,6 +9,10 @@ type find_module_result =
 	| BadModule of module_skip_reason
 	| NoModule
 
+(* Dirty dependencies of modules reused from the cache, to be typed again (with
+   the compilation context that found them). *)
+let dirty_dependencies : (Common.context * path) list ref = ref []
+
 let type_module_hook : (Common.context -> (stage -> (unit -> unit) -> unit) -> path -> pos -> find_module_result) ref = ref (fun _ _ _ _ -> NoModule)
 
 let create_fake_module com file =

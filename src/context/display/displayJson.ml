@@ -495,6 +495,10 @@ let handler =
 				"fileSystemCalls",jint (Atomic.get Vfs.last_compilation_syscalls);
 			])
 		);
+		"server/retyped", (fun hctx ->
+			(* The modules typed by the previous compilation. *)
+			Result (jarray (List.map jstring (List.sort compare !DepRecord.last_typed)))
+		);
 		"server/overlay", (fun hctx ->
 			let file = hctx.jsonrpc#get_string_param "file" in
 			begin match hctx.jsonrpc#get_opt_param (fun () -> Some (hctx.jsonrpc#get_string_param "contents")) None with

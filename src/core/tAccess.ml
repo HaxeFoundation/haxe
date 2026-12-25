@@ -109,6 +109,7 @@ module Header = struct
 	(* The header of a class: type parameters, super class, interfaces,
 	   declared metadata. *)
 	let demand c =
+		if !DepRecord.enabled then DepRecord.record_type c.cl_path "header";
 		if c.cl_build_header != header_done then
 			with_class_claim c (fun () -> c.cl_build_header ())
 
@@ -166,33 +167,74 @@ let with_build_claim c f =
 	else if has_build_macros c then with_class_claim ~ordered:true c f
 	else with_unlocked_build c f
 
-(* Builds class [c] (its [members] query) and gives its build state. *)
-let build c =
+let build_state c =
 	if c.cl_build == built then Built
 	else with_build_claim c (fun () -> c.cl_build ())
+
+(* Builds class [c] (its [members] query) and gives its build state: the
+   caller reads its members. *)
+let build c =
+	if !DepRecord.enabled then DepRecord.record_type c.cl_path "members";
+	build_state c
+
+(* Builds class [c] for a caller that reads its members through [Members] only
+   (a field found or not by name, all of them), which records what it reads:
+   building reads the header (an instance of the class in a type). *)
+let build_header c =
+	if !DepRecord.enabled then DepRecord.record_type c.cl_path "header";
+	build_state c
 
 module Members = struct
 	(* The members of a class, after its build macros, connected. *)
 	let demand c =
+		if !DepRecord.enabled then DepRecord.record_type c.cl_path "members";
 		if c.cl_build != built then
 			with_build_claim c (fun () -> if not (List.memq c !not_ready) then ignore (c.cl_build ()))
 
-	let fields c = demand c; c.cl_fields
-	let ordered_fields c = demand c; c.cl_ordered_fields
-	let statics c = demand c; c.cl_statics
-	let ordered_statics c = demand c; c.cl_ordered_statics
-	let constructor c = demand c; c.cl_constructor
+	(* all the fields of a class: their signatures are read too (the
+	   fingerprint of the members does not include them) *)
+	let all_sigs c l =
+		if !DepRecord.enabled then List.iter (fun cf -> DepRecord.record_field c cf "sig") l
 
-	let find_field c name = PMap.find name (fields c)
-	let find_static c name = PMap.find name (statics c)
+	let fields c = demand c; all_sigs c c.cl_ordered_fields; c.cl_fields
+	let ordered_fields c = demand c; all_sigs c c.cl_ordered_fields; c.cl_ordered_fields
+	let statics c = demand c; all_sigs c c.cl_ordered_statics; c.cl_statics
+	let ordered_statics c = demand c; all_sigs c c.cl_ordered_statics; c.cl_ordered_statics
+	(* the constructor reads its signature, or that the class has none (one
+	   added would be found) *)
+	let constructor c =
+		if c.cl_build != built then
+			with_build_claim c (fun () -> if not (List.memq c !not_ready) then ignore (c.cl_build ()));
+		if !DepRecord.enabled then (match c.cl_constructor with
+			| Some cf -> DepRecord.record_field c cf "sig"
+			| None -> DepRecord.record_absent c.cl_path "new" false);
+		c.cl_constructor
+
+	(* a field found by name: its signature is read *)
+	let found c cf =
+		if !DepRecord.enabled then DepRecord.record_field c cf "sig";
+		cf
+
+	(* a field found by name reads its signature only; a field not found reads
+	   that the class has no field of that name (one added would be found) *)
+	let find_in c map static name =
+		if c.cl_build != built then
+			with_build_claim c (fun () -> if not (List.memq c !not_ready) then ignore (c.cl_build ()));
+		match PMap.find name (map c) with
+		| cf -> found c cf
+		| exception Not_found -> if !DepRecord.enabled then DepRecord.record_absent c.cl_path name static; raise Not_found
+
+	let find_field c name = find_in c (fun c -> c.cl_fields) false name
+	let find_static c name = find_in c (fun c -> c.cl_statics) true name
 
 	(* The constructors of an enum. *)
-	let enum_constructors e = complete_module e.e_module; e.e_constrs
-	let enum_names e = complete_module e.e_module; e.e_names
+	let enum_constructors e = if !DepRecord.enabled then DepRecord.record_type e.e_path "members"; complete_module e.e_module; e.e_constrs
+	let enum_names e = if !DepRecord.enabled then DepRecord.record_type e.e_path "members"; complete_module e.e_module; e.e_names
 	let find_enum_constructor e name = PMap.find name (enum_constructors e)
 
 	(* The members of an abstract: its implementation class, casts and operators. *)
 	let abstract a =
+		if !DepRecord.enabled then DepRecord.record_type a.a_path "members";
 		complete_module a.a_module;
 		(match a.a_impl with Some c -> demand c | None -> ());
 		a

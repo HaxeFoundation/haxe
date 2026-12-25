@@ -613,11 +613,13 @@ let push_unit q i push =
 
 (* Adds a unit to stage [p]. *)
 let schedule g (p : stage) f = with_program g @@ fun q ->
+	let f = DepRecord.capture f in
 	push_unit q (Obj.magic p) (fun s -> Queue.push f s.ps_units)
 
 (* Adds a late unit to stage [p]: it runs once the stage has no other unit
    left. *)
 let schedule_late g (p : stage) f = with_program g @@ fun q ->
+	let f = DepRecord.capture f in
 	push_unit q (Obj.magic p) (fun s -> Queue.push f s.ps_late)
 
 (* HAXE_TYPER_SHUFFLE=<seed>: the units of a stage run in a random order, to
@@ -873,7 +875,7 @@ let can_access ctx c cf ?(check_prop=false) ?(is_setter=false) stat =
 					match (TAccess.Members.constructor c) with
 					| Some cf ->
 						if allowed cf then true
-						else if cf.cf_expr = None then false (* maybe it's an inherited auto-generated constructor *)
+						else if has_class_field_flag cf CfInheritedConstructor then false (* the access of the inherited one applies *)
 						else raise Not_found
 					| _ -> false
 				) else

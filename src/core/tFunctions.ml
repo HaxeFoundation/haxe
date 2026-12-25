@@ -225,9 +225,9 @@ let find_field c name kind =
 	| CfrConstructor ->
 		begin match (TAccess.Members.constructor c) with Some cf -> cf | None -> raise Not_found end
 	| CfrStatic ->
-		PMap.find name (TAccess.Members.statics c)
+		TAccess.Members.find_static c name
 	| CfrMember ->
-		PMap.find name (TAccess.Members.fields c)
+		TAccess.Members.find_field c name
 	| CfrInit ->
 		begin match c.cl_init with Some cf -> cf | None -> raise Not_found end
 
@@ -704,6 +704,8 @@ let apply_params ?stack cparams params t =
 	loop t
 
 let apply_typedef td tl =
+	(* the target of a typedef is in its header *)
+	if !DepRecord.enabled then DepRecord.record_type td.t_path "header";
 	apply_params td.t_params tl td.t_type
 
 let monomorphs eparams t =
@@ -1004,7 +1006,7 @@ let field_type f =
 let rec raw_class_field build_type c tl i =
 	let apply = apply_params c.cl_params tl in
 	try
-		let f = PMap.find i (TAccess.Members.fields c) in
+		let f = TAccess.Members.find_field c i in
 		Some (c,tl), build_type f , f
 	with Not_found -> try (match TAccess.Members.constructor c with
 		| Some ctor when i = "new" -> Some (c,tl), build_type ctor,ctor
@@ -1071,11 +1073,11 @@ let quick_field t n =
 			let ef = PMap.find n (TAccess.Members.enum_constructors e) in
 			FEnum(e,ef)
 		| ClassStatics c ->
-			FStatic (c,PMap.find n (TAccess.Members.statics c))
+			FStatic (c,TAccess.Members.find_static c n)
 		| AbstractStatics a ->
 			begin match a.a_impl with
 				| Some c ->
-					let cf = PMap.find n (TAccess.Members.statics c) in
+					let cf = TAccess.Members.find_static c n in
 					FStatic(c,cf) (* is that right? *)
 				| _ ->
 					raise Not_found

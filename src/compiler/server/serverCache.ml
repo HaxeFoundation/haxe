@@ -187,6 +187,11 @@ let package_directory_changed sctx com dir =
 		Hashtbl.add sctx.package_directories (sign,dir) changed;
 		changed
 
+(* The file a lookup of module [path] finds, "" if none (query graph, phase 6). *)
+let resolve_for_graph com path =
+	try Path.get_full_path (TypeloadParse.resolve_module_file com path (ref (fst path)) null_pos).ClassPaths.file
+	with _ -> ""
+
 (* Checks if module [m] can be reused from the cache and returns None in that case. Otherwise, returns
    [Some m'] where [m'] is the module responsible for [m] not being reusable. *)
 let check_module sctx com m_path m_extra p =
@@ -264,6 +269,35 @@ let check_module sctx com m_path m_extra p =
 	in
 	let start_mark = sctx.compilation_step in
 	let unknown_state_modules = ref [] in
+	(* the query graph of this context, for the modules it traces *)
+	let own_sign = CommonCache.get_cache_sign com in
+	let graph = if NodeGraph.disabled then None else NodeGraph.find_opt own_sign in
+	let module_valid = ref (fun _ -> true) in
+	let macro_module_valid = ref (fun _ _ -> true) in
+	let validation = Option.map (fun g ->
+		NodeGraph.begin_validation g start_mark (fun () -> get_changed_directories sctx com <> []) (fun () -> com.class_paths#as_string_list);
+		let current_decls f =
+			if file_time f.NodeGraph.f_path = f.f_time then
+				f.f_decls
+			else
+				(* changed: parsed again, the parse is cached for typing *)
+				try
+					let rfile,_,_,parsed,_,_ = TypeloadParse.parse_module' com f.f_module p in
+					Some (NodeGraph.decl_table rfile.ClassPaths.file parsed)
+				with _ ->
+					None
+		in
+		{
+			NodeGraph.v_graph = g;
+			v_decls = current_decls;
+			v_resolve = resolve_for_graph com;
+			v_module_valid = (fun path -> !module_valid path);
+			v_macro_module_valid = (fun sign path -> !macro_module_valid sign path);
+			v_provisional = [];
+			v_failed = None;
+			v_assume = not !NodeGraph.no_assumptions && !NodeGraph.attempts < 3 && com.display.dms_kind = DMNone;
+		}
+	) graph in
 	let rec check m_path m_extra =
 		let check_module_path () =
 			match m_extra.m_kind with
@@ -316,6 +350,17 @@ let check_module sctx com m_path m_extra p =
 			(com.cs#get_context sign)#find_module_extra mpath
 		in
 		let check_dependencies () =
+			(* A module traced by the graph is valid when what it read did not
+			   change: its dependencies on the code of its context are covered. *)
+			let traced = match validation with
+				| Some v when m_extra.m_sign = own_sign && m_extra.m_kind = MCode && NodeGraph.is_traced v.v_graph m_path ->
+					v.v_failed <- None;
+					if not (Timer.time com.timer_ctx ["server";"module cache";"graph"] (NodeGraph.module_valid v) m_path) then
+						raise (Dirty (ReadChanged (Option.default "?" v.v_failed)));
+					true
+				| _ ->
+					false
+			in
 			PMap.iter (fun _ mdep ->
 				let sign = mdep.md_sign in
 				let mpath = mdep.md_path in
@@ -324,7 +369,9 @@ let check_module sctx com m_path m_extra p =
 				with Not_found ->
 					raise (Dirty (DependencyNotCached mpath))
 				in
-				match check mpath m2_extra with
+				if traced && sign = own_sign && m2_extra.m_kind = MCode then
+					()
+				else match check mpath m2_extra with
 				| None -> ()
 				| Some reason -> raise (Dirty (DependencyDirty(mpath,reason)))
 			) m_extra.m_deps
@@ -377,6 +424,13 @@ let check_module sctx com m_path m_extra p =
 			dirty
 		end
 	in
+	module_valid := (fun path ->
+		try check path ((com.cs#get_context own_sign)#find_module_extra path) = None with Not_found -> false
+	);
+	macro_module_valid := (fun sign path ->
+		try check path ((com.cs#get_context sign)#find_module_extra path) = None with Not_found -> false
+	);
+	let assumptions = Option.map (fun v -> v.NodeGraph.v_graph.assumptions) validation in
 	let reset_unknown () =
 		List.iter (fun m_extra -> match m_extra.m_cache_state with
 			| MSUnknown ->
@@ -384,11 +438,17 @@ let check_module sctx com m_path m_extra p =
 				m_extra.m_cache_state <- MSGood;
 			| MSGood | MSBad _ ->
 				()
-		) !unknown_state_modules
+		) !unknown_state_modules;
+		Option.may (fun v ->
+			NodeGraph.forget_provisional v;
+			(* the assumptions made for modules that are typed again anyway *)
+			Option.may (fun l -> v.NodeGraph.v_graph.assumptions <- l) assumptions
+		) validation
 	in
 	(* A check interrupted by an exception (a syntax error met when comparing the content of a file)
 	   leaves the modules it visited to be checked again. *)
 	let state = try check m_path m_extra with e -> reset_unknown (); raise e in
+	if state = None then Option.may (fun v -> v.NodeGraph.v_provisional <- []) validation;
 	begin match state with
 	| None ->
 		(* If the entire subgraph is clean, we can set all modules to good state *)
@@ -449,8 +509,12 @@ let rec add_modules sctx com delay (m : module_def) (p : pos) =
 								Some m
 							| NoModule ->
 								failwith (Printf.sprintf "Unexpectedly could not find module %s as a dependency of %s" (s_type_path mpath) (s_type_path m0.m_path))
-							| BadModule reason ->
-								failwith (Printf.sprintf "Unexpected bad module %s (%s) as a dependency of %s" (s_type_path mpath) (Printer.s_module_skip_reason reason) (s_type_path m0.m_path))
+							| BadModule _ ->
+								(* a module can be valid although a module it depends on is not,
+								   when what it read from it did not change: that one is typed
+								   again after it *)
+								TypeloadCacheHook.dirty_dependencies := (com,mpath) :: !TypeloadCacheHook.dirty_dependencies;
+								None
 						in
 						Option.may (fun m2 -> add_modules (tabs ^ "  ") m0 m2) m2
 					end
@@ -573,6 +637,58 @@ let resolve_class_paths sctx com =
 		ignore (absolute_class_paths com);
 		Option.may (fun mcom -> ignore (absolute_class_paths mcom)) (com.get_macros())
 	end
+
+(* Stores the query graph of the modules typed in this compilation,
+   and checks the assumptions of early cutoff: if one does not hold, the
+   compilation is done again (raises [NodeGraph.Retry]). *)
+let assumed_graphs com =
+	List.filter (fun (g : NodeGraph.graph) -> g.assumptions <> []) (List.filter_map NodeGraph.find_opt
+		(CommonCache.get_cache_sign com :: (match com.get_macros () with Some mcom -> [CommonCache.get_cache_sign mcom] | None -> [])))
+
+(* Typing stopped on an error: it can come from a false assumption, which one
+   is not known. *)
+let retry_if_assumed com =
+	let assumed = assumed_graphs com in
+	if assumed <> [] then begin
+		List.iter (fun g -> g.NodeGraph.assumptions <- []) assumed;
+		NodeGraph.no_assumptions := true;
+		raise NodeGraph.Retry
+	end
+
+let store_graph com =
+	if Common.has_error_to_report com then retry_if_assumed com;
+	let assumed = assumed_graphs com in
+	if com.sctx.is_server && com.display.dms_full_typing && com.display.dms_populate_cache && not (Common.has_error_to_report com) then begin
+		let store com =
+			let cc = CommonCache.get_cache com in
+			let decls_of m =
+				try Some (cc#find_file (com.part_scope.file_keys#get (Path.UniqueKey.lazy_path m.m_extra.m_file))).c_decls
+				with Not_found -> None
+			in
+			(* the version in the cache is the previous one, until the end of the compilation *)
+			let is_typed m = match cc#find_module_opt m.m_path with Some m' -> m' != m | None -> true in
+			NodeGraph.prepare_store com (resolve_for_graph com) decls_of is_typed
+		in
+		DepRecord.last_typed := [];
+		Timer.time com.timer_ctx ["server";"query graph"] (fun () ->
+			let prepared = store com :: (match com.get_macros() with Some mcom -> [store mcom] | None -> []) in
+			(* the graph is stored only if the assumptions held: otherwise the
+			   compilation is done again, knowing the new fingerprints of the
+			   nodes that changed, with the graph of the previous compilation *)
+			let failed = List.concat_map (fun (failed,_) -> failed ()) prepared in
+			if failed <> [] then begin
+				List.iter (fun (key,fp) -> Hashtbl.replace NodeGraph.known_changed key fp) failed;
+				List.iter (fun g -> g.NodeGraph.assumptions <- []) assumed;
+				incr NodeGraph.attempts;
+				raise NodeGraph.Retry
+			end;
+			List.iter (fun (_,apply) -> apply ()) prepared
+		) ();
+		(* the edges, once the server answered (before the maintenance tasks,
+		   which empty the expressions of cached fields) *)
+		com.cs#add_task (new arbitrary_task ["query graph"] 10 NodeGraph.flush)
+	end else
+		List.iter (fun g -> g.NodeGraph.assumptions <- []) assumed
 
 let after_save sctx com =
 	if sctx.is_server && not (Common.has_error_to_report com) then
