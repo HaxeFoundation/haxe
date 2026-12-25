@@ -273,7 +273,7 @@ let rec define_type gctx ctx t =
 	match t with
 	| HVoid | HUI8 | HUI16 | HI32 | HI64 | HF32 | HF64 | HBool | HBytes | HDyn | HArray _ | HType | HDynObj | HNull _ | HGUID -> ()
 	| HAbstract _ ->
-		define ctx "#include <hl/natives.h>";
+		define ctx "#include <hl/abstracts.h>";
 	| HRef t ->
 		(* a pointer to the C type of [t] (hl.Ref<String> is String* ) *)
 		define_type gctx ctx t
@@ -1631,10 +1631,10 @@ let write_c com file (code:code) gnames num_domains =
 	Path.mkdir_recursive "" (ExtString.String.nsplit (gctx.dir ^ "/hl") "/");
 
 	(
-	let ctx = open_file gctx "hl/natives.h" in
-	let line = linec ctx and sexpr fmt = Printf.ksprintf (exprc ctx) fmt in
-	define ctx "#ifndef HL_NATIVES_H";
-	define ctx "#define HL_NATIVES_H";
+	(* included by the types : must not include any of them *)
+	let ctx = open_file gctx "hl/abstracts.h" in
+	define ctx "#ifndef HL_ABSTRACTS_H";
+	define ctx "#define HL_ABSTRACTS_H";
 	define ctx "// Abstract decls";
 	let rec get_abstracts = function
 		| [] -> []
@@ -1644,7 +1644,16 @@ let write_c com file (code:code) gnames num_domains =
 	in
 	let abstracts = List.sort compare (get_abstracts (Array.to_list all_types)) in
 	List.iter (fun name -> define ctx (sprintf "typedef struct _%s %s;" name name)) abstracts;
-	define ctx "";
+	linec ctx "#endif";
+	linec ctx "";
+	close_file ctx;
+	);
+
+	(
+	let ctx = open_file gctx "hl/natives.h" in
+	let line = linec ctx and sexpr fmt = Printf.ksprintf (exprc ctx) fmt in
+	define ctx "#ifndef HL_NATIVES_H";
+	define ctx "#define HL_NATIVES_H";
 	line "// Natives functions";
 	let sorted_natives = Array.copy code.natives in
 	Array.sort (fun n1 n2 -> let mk (lib,name,_,_) = code.strings.(lib), code.strings.(name) in compare (mk n1) (mk n2)) sorted_natives;
