@@ -354,12 +354,32 @@ let format_messages defines messages =
 	) in
 	ExtLib.String.join "\n" lines
 
+(* Sorts messages by position, keeping each message with the related messages
+   that follow it (depth > 0), so that the report does not depend on the order
+   in which things were typed. The sort is stable:
+   messages at the same position keep their order. *)
+let sort_by_position messages =
+	let rec groups acc current = function
+		| [] ->
+			List.rev (match current with [] -> acc | _ -> List.rev current :: acc)
+		| m :: l when m.cm_depth = 0 && current <> [] ->
+			groups (List.rev current :: acc) [m] l
+		| m :: l ->
+			groups acc (m :: current) l
+	in
+	let key = function
+		| m :: _ -> (m.cm_pos.pfile,m.cm_pos.pmin)
+		| [] -> ("",0)
+	in
+	List.concat (List.stable_sort (fun g1 g2 -> compare (key g1) (key g2)) (groups [] [] messages))
+
 (** Format and dispatch compiler messages.
-    [defines] controls formatting options, [messages] is the ordered list of
-    messages (oldest first, i.e. already reversed from the accumulation order),
-    [set_error] is called when a formatter configuration
-    error is encountered, and [on_message sev str] receives each formatted message. *)
+    [defines] controls formatting options, [messages] is the list of messages
+    in accumulation order (newest first), displayed sorted by position,
+    [set_error] is called when a formatter configuration error is encountered,
+    and [on_message sev str] receives each formatted message. *)
 let display_messages_from defines messages ~set_error on_message = begin
+	let messages = sort_by_position (List.rev messages) in
 	let absolute_positions = Define.defined defines Define.MessageAbsolutePositions in
 	let ectx = create_error_context absolute_positions in
 	ectx.max_lines <- get_max_line ectx.max_lines messages;
@@ -421,10 +441,3 @@ let display_messages_from defines messages ~set_error on_message = begin
 
 	if !log_messages then (Option.get !close_logs) ();
 end
-
-(** Convenience wrapper that extracts defines and messages from a compilation context.
-    Reverses [ctx.messages] (which accumulates newest-first) to oldest-first order. *)
-let display_messages com on_message =
-	display_messages_from com.defines (List.rev com.part_scope.messages)
-		~set_error:(fun () -> com.part_scope.has_error <- true) on_message
-
