@@ -1378,7 +1378,7 @@ let make_function_table code =
 			Globals.die "" __LOC__);
 		ft.fe_decl <- Some f;
 		Array.iter (fun op ->
-			match op with
+			match heap_alloc f.regs op with
 			| OCall0 (_,fid)
 			| OCall1 (_,fid,_)
 			| OCall2 (_,fid,_,_)
