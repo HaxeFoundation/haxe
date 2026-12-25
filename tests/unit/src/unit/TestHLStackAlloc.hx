@@ -254,6 +254,15 @@ class TestHLStackAlloc extends Test {
 		return sum(h.p, h.p);
 	}
 
+	@:pure(false) static function isInt(v:Dynamic)
+		return Std.isOfType(v, Int);
+
+	@:pure(false) static function compare(a:Dynamic, b:Dynamic)
+		return Reflect.compare(a, b);
+
+	static function tempBox(i:Int)
+		return isInt(i) ? compare(i, i + 1) : 0;
+
 	static function keptObject(i:Int) {
 		store(new Point(i, i));
 		return i;
@@ -263,6 +272,7 @@ class TestHLStackAlloc extends Test {
 		t(allocs(tempObjects) < LOOP / 10);
 		t(allocs(tempEnum) < LOOP / 10);
 		t(allocs(tempContent) < LOOP / 10);
+		t(allocs(tempBox) < LOOP / 10);
 		t(allocs(keptObject) >= LOOP / 2);
 	}
 	#end

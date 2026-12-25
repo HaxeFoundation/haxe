@@ -1,0 +1,6 @@
+[ERROR] Main.hx:3: characters 17-18
+
+ 3 |  @:hlNoStore(a, c)
+   |                 ^
+   | Unknown argument c
+

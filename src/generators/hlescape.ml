@@ -30,7 +30,7 @@
 
 	An allocation is moved to the stack if it is never stored in something that
 	can outlive the function, never returned, never given to something unknown
-	(closure call, native not listed in [native_effects]), and if two values made
+	(closure call, native without [@:hlNoStore]), and if two values made
 	by the same opcode can't be used at the same time (in a loop).
 *)
 open Hlcode
@@ -49,34 +49,26 @@ let f_stored = 8 (* the value is stored in another one that doesn't escape *)
 
 (* ---- NATIVES ---- *)
 
-type native_effect =
-	| ENone (* only read during the call *)
-	| EContent (* what it contains can be stored or returned, not the value itself *)
-	| EResult (* can be the result of the call *)
-	| EToString (* only read, but can call __string *)
-	| ECompare (* only read, but can call __compare *)
-	| EEscape
-
 (*
-	The effect of the natives on their arguments (the last one applies to the
-	remaining arguments). An argument escapes if the native is not listed.
-	Scalars, bytes, types and abstracts are not tracked: their effect is ignored.
-	A closure called by a native before it returns does not escape.
+	For each native having a [@:hlNoStore], tells for each argument if it is not
+	stored: neither the value nor what it contains can be used after the call,
+	unless it is returned. The arguments of the other natives escape.
+	Scalars, bytes, types and abstracts are not tracked, so they don't need it.
+	A closure called by a native before it returns is not stored.
 *)
-let native_effects =
-	let h = Hashtbl.create 0 in
-	let add effects names = List.iter (fun n -> Hashtbl.replace h n effects) names in
-	add [ENone] [
-		"alloc_array"; "array_type"; "array_bytes";
-		"bsort_i32"; "bsort_f64"; "bsort_f32"; "bsort_i64";
-		"type_check"; "type_safe_cast"; "get_type"; "obj_fields"; "obj_has_field"; "mem_compact_size";
-		"dyn_call_check"; "fun_compare"; "is_prim_loaded"; "ptr_compare";
-		"math_isnan"; "math_isfinite";
-	];
-	add [EContent] ["array_blit"; "enum_parameters"; "obj_copy"];
-	add [EToString] ["value_to_string"];
-	add [ECompare] ["dyn_compare"];
-	h
+type no_store = (string * string, bool array) Hashtbl.t
+
+(* the natives which are part of the language: they only read their arguments, but can call some of their methods *)
+type runtime_call =
+	| RTRead
+	| RTToString
+	| RTCompare
+
+let runtime_call = function
+	| "std", "dyn_op" -> Some RTRead
+	| "std", "value_to_string" -> Some RTToString
+	| "std", ("dyn_compare" | "type_enum_eq") -> Some RTCompare
+	| _ -> None
 
 (* ---- FUNCTION SCAN ---- *)
 
@@ -251,27 +243,22 @@ let scan prog natives f =
 				| HStruct _ when packed_field f.regs.(o) fid -> flag f_content (get v)
 				| _ -> store (get o) (get v)
 		in
-		let native_call r (lib,name) args =
-			let effects = if lib = "std" then (try Hashtbl.find native_effects name with Not_found -> [EEscape]) else [EEscape] in
+		let native_call r (native,no_store) args =
 			let res = ref ISet.empty in
-			let rec loop effects args =
-				match effects, args with
-				| _, [] | [], _ -> ()
-				| e :: el, a :: args ->
-					let s = get a in
-					(match e with
-					| ENone -> ()
-					| EContent -> flag f_content s
-					| EResult -> res := set_union !res s
-					| EToString -> iter s (fun n -> emit (RToString n))
-					| ECompare -> iter s (fun n -> emit (RCompare n))
-					| EEscape -> escape s);
-					loop (if el = [] then effects else el) args
-			in
-			loop effects args;
-			if name = "alloc_array" && lib = "std" then set r (node i KAlloc)
+			(match runtime_call native with
+			| Some c ->
+				List.iter (fun a -> iter (get a) (fun n ->
+					match c with
+					| RTRead -> ()
+					| RTToString -> emit (RToString n)
+					| RTCompare -> emit (RCompare n)
+				)) args
+			| None ->
+				list_iteri (fun i a ->
+					if i < Array.length no_store && no_store.(i) then res := set_union !res (get a) else escape (get a)
+				) args);
+			if native = ("std","alloc_array") then set r (node i KAlloc)
 			else if tracked.(r) then set r (ISet.add 0 !res)
-			else escape !res
 		in
 		let call r target args =
 			match target with
@@ -799,10 +786,13 @@ let solve prog classes scans =
 		) allocs
 	) scans
 
-let optimize pool code =
+let optimize pool (no_store : no_store) code =
 	let nfuns = Array.length code.functions in
 	let prog, classes = prepare code in
-	let natives = Array.map (fun (lib,name,_,_) -> code.strings.(lib), code.strings.(name)) code.natives in
+	let natives = Array.map (fun (lib,name,_,_) ->
+		let native = code.strings.(lib), code.strings.(name) in
+		native, (try Hashtbl.find no_store native with Not_found -> [||])
+	) code.natives in
 	let scans = Array.make nfuns { s_kinds = [||]; s_relations = []; s_allocs = [] } in
 	let scan i = Array.unsafe_set scans i (scan prog natives code.functions.(i)) in
 	(match pool with

@@ -285,6 +285,7 @@ class Type {
 	}
 
 	@:hlNative("std", "enum_parameters")
+	@:hlNoStore
 	static function _enumParameters(e:EnumValue):hl.NativeArray<Dynamic> {
 		return null;
 	}

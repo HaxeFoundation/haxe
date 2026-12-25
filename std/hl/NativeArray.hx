@@ -90,7 +90,7 @@ package hl;
 		return untyped $refdata(this);
 	}
 
-	@:hlNative("std", "array_type") public function getType():Type {
+	@:hlNative("std", "array_type") @:hlNoStore public function getType():Type {
 		return null;
 	}
 
