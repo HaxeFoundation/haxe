@@ -309,8 +309,9 @@ let check_module sctx com m_path m_extra p =
 		| NoFileSystemCheck when !ServerConfig.do_not_check_modules && com.display.dms_kind <> DMNone -> true
 		| _ -> false
 	in
-	(* With the watched file system view, the path of the module is resolved
-	   again: it must still give the file of the module. *)
+	(* With the watched file system view, or when the module can come from other
+	   class paths, its path is resolved again: it must still give the file of
+	   the module. *)
 	let check_module_resolution com m_path m_extra =
 		match m_path with
 		| _,name when String.length name > 0 && name.[0] = '_' ->
@@ -329,7 +330,7 @@ let check_module sctx com m_path m_extra p =
 				()
 	in
 	let check_module_shadowing com m_path m_extra =
-		if !Vfs.mode = Vfs.Watched then
+		if !Vfs.mode = Vfs.Watched || Hashtbl.mem sctx.several_class_paths (Define.get_signature com.defines) then
 			check_module_resolution com m_path m_extra
 		else
 			check_module_shadowing com m_path m_extra
@@ -398,7 +399,7 @@ let check_module sctx com m_path m_extra p =
 		| Some mcom ->
 			let msign = CommonCache.get_cache_sign mcom in
 			Option.map (fun gm ->
-				NodeGraph.begin_validation gm start_mark (fun () -> get_changed_directories sctx mcom <> []) (fun () -> mcom.class_paths#as_string_list);
+				NodeGraph.begin_validation gm start_mark (fun () -> get_changed_directories sctx mcom <> []) (fun () -> absolute_class_paths mcom);
 				let rec vm = {
 					NodeGraph.v_graph = gm;
 					v_decls = current_decls mcom;
@@ -431,7 +432,7 @@ let check_module sctx com m_path m_extra p =
 		match mv with Some (s,vm) when s = sign -> Some vm | _ -> None
 	in
 	let validation = Option.map (fun g ->
-		NodeGraph.begin_validation g start_mark (fun () -> get_changed_directories sctx com <> []) (fun () -> com.class_paths#as_string_list);
+		NodeGraph.begin_validation g start_mark (fun () -> get_changed_directories sctx com <> []) (fun () -> absolute_class_paths com);
 		{
 			NodeGraph.v_graph = g;
 			v_decls = current_decls com;
@@ -745,6 +746,7 @@ let watch_directories sctx com =
 		if (Hashtbl.find sctx.class_paths sign) <> class_path_strings then begin
 			ServerMessage.class_paths_changed com "";
 			Hashtbl.replace sctx.class_paths sign class_path_strings;
+			Hashtbl.replace sctx.several_class_paths sign ();
 			cs#clear_directories sign;
 			cs#clear_package_directories sign;
 			(cs#get_context sign)#set_initialized false;
