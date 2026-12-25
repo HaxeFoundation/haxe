@@ -308,7 +308,10 @@ let encode_string_map convert m =
 	PMap.iter (fun key value -> RuntimeStringHashtbl.add h (create_ascii key) (convert value)) m;
 	encode_string_map_direct h
 
+let fake_proto_mutex = Mutex.create ()
+
 let fake_proto cache path =
+	Mutex.protect fake_proto_mutex @@ fun () ->
 	try Hashtbl.find cache path
 	with Not_found ->
 		let proto = {
@@ -320,9 +323,12 @@ let fake_proto cache path =
 			pparent = None;
 			pkind = PInstance;
 			pvalue = vnull;
-			pepoch = 0;
 			pinit = [];
 			preset = [||];
+			presettable = [||];
+			pshared = [||];
+			pdomain = [||];
+			pdomain_epoch = [||];
 		} in
 		proto.pvalue <- vprototype proto;
 		Hashtbl.replace cache path proto;
@@ -366,9 +372,12 @@ let ref_proto =
 		pparent = None;
 		pkind = PInstance;
 		pvalue = vnull;
-		pepoch = 0;
 		pinit = [];
 		preset = [||];
+		presettable = [||];
+		pshared = [||];
+		pdomain = [||];
+		pdomain_epoch = [||];
 	} in
 	proto.pvalue <- vprototype proto;
 	proto

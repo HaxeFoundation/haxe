@@ -464,7 +464,7 @@ let emit_vector_length_read exec p = fun env -> vint (Array.length (as_vector p 
 let emit_bytes_length_read exec p = fun env -> vint (Bytes.length (as_bytes p (exec env)))
 
 let emit_proto_field_read proto i = fun env ->
-	proto.pfields.(i)
+	get_static proto i
 
 let emit_instance_field_read exec p i = fun env -> match exec env with
 	| VInstance vi -> vi.ifields.(i)
@@ -574,7 +574,7 @@ let emit_capture_write slot exec = fun env ->
 
 let emit_proto_field_write proto i exec2 = fun env ->
 	let v = exec2 env in
-	proto.pfields.(i) <- v;
+	set_static proto i v;
 	v
 
 let emit_instance_field_write exec1 p i exec2 = fun env -> match exec1 env with
@@ -666,10 +666,10 @@ let emit_capture_read_write slot exec fop prefix = fun env ->
 	if prefix then v else v1
 
 let proto_field_read_write proto i exec2 fop prefix env =
-	let vf = proto.pfields.(i) in
+	let vf = get_static proto i in
 	let v2 = exec2 env in
 	let v = fop vf v2 in
-	proto.pfields.(i) <- v;
+	set_static proto i v;
 	if prefix then v else vf
 
 let emit_proto_field_read_write proto i exec2 fop prefix = fun env ->
@@ -699,9 +699,9 @@ let emit_field_read_write exec1 p1 name exec2 fop prefix = fun env ->
 		let i = get_instance_field_index vi.iproto name null_pos in
 		instance_field_read_write vi i exec2 fop prefix env
 	| VPrototype proto ->
-		!on_shared_state ();
-		fresh_statics proto;
 		let i = get_proto_field_index proto name in
+		if is_shared_static proto i then !on_shared_state ();
+		fresh_statics proto;
 		proto_field_read_write proto i exec2 fop prefix env
 	| _ ->
 		let vf = field v1 name in

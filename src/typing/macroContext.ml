@@ -236,6 +236,7 @@ let make_macro_com_api com mcom p =
 		is_building = (fun () -> false);
 		partially_built_class_read = (fun _ -> ());
 		class_built_by_expansion = (fun _ -> true);
+		is_local_class = (fun _ -> false);
 		field_body_read = (fun _ -> ());
 		declared_meta_read = (fun _ -> ());
 		define_type = (fun v mdep ->
@@ -343,7 +344,7 @@ let make_macro_api ctx mctx p =
 			raise_typing_error (Printf.sprintf "The fields of %s are read during its own build: use Context.getBuildFields()" (s_type_path c.cl_path)) p
 	in
 	let class_built_by_expansion c =
-		is_local_class c || List.memq c !MacroApi.expansion_built
+		is_local_class c || List.memq c (DomainLocal.get MacroApi.expansion_built)
 	in
 	let field_body_read cf =
 		if List.exists (fun (_,_,cf',_) -> cf' == cf) (DomainLocal.get TypeloadFields.TypeBinding.fields_being_inferred) then
@@ -524,6 +525,7 @@ let make_macro_api ctx mctx p =
 		);
 		MacroApi.partially_built_class_read;
 		MacroApi.class_built_by_expansion;
+		MacroApi.is_local_class;
 		MacroApi.field_body_read;
 		MacroApi.declared_meta_read;
 		MacroApi.get_build_fields = (fun() ->
@@ -924,9 +926,9 @@ let do_call_macro com api cpath name args p =
 	let timer_level = Timer.level_from_define com.defines Define.MacroTimes in
 	let f = Interp.call_path (Interp.get_ctx()) ((fst cpath) @ [snd cpath]) name args in
 	(* the classes whose build this expansion forces (Context.buildType) *)
-	let old_built = !MacroApi.expansion_built in
-	MacroApi.expansion_built := [];
-	let r = Std.finally (fun () -> MacroApi.expansion_built := old_built) (fun () ->
+	let old_built = (DomainLocal.get MacroApi.expansion_built) in
+	DomainLocal.set MacroApi.expansion_built ([]);
+	let r = Std.finally (fun () -> DomainLocal.set MacroApi.expansion_built (old_built)) (fun () ->
 		MacroApi.with_current_api api (fun () -> macro_timer com.timer_ctx timer_level ["execution";s_type_path cpath ^ "." ^ name] None f api)
 	) () in
 	if com.verbose then Common.log com ("Exiting macro " ^ s_type_path cpath ^ "." ^ name);
@@ -1209,7 +1211,7 @@ let call_init_macro com mctx e =
 let finalize_macro_api tctx mctx =
 	let api = make_macro_api tctx mctx null_pos in
 	Option.may (fun (select,_) -> select ()) mctx.g.macros;
-	(Interp.get_ctx ()).curapi <- api
+	EvalContext.set_curapi (Interp.get_ctx ()) api
 
 let interpret ctx args =
 	Parallel.ManagedPool.release ctx.com.sctx.pool;
@@ -1221,5 +1223,5 @@ let interpret ctx args =
 		| Some e -> ignore(Interp.eval_expr mctx e)
 
 let setup() =
-	MacroApi.current_macro_module := (fun () -> (Interp.get_ctx()).EvalContext.curapi.MacroApi.current_module ());
+	MacroApi.current_macro_module := (fun () -> (EvalContext.curapi (Interp.get_ctx())).MacroApi.current_module ());
 	Interp.setup Interp.macro_api

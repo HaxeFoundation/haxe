@@ -60,6 +60,8 @@ type 'value compiler_api = {
 	   that has build macros (-D macro-meta-check) *)
 	partially_built_class_read : tclass -> unit;
 	class_built_by_expansion : tclass -> bool;
+	(* the class being built by the expansion *)
+	is_local_class : tclass -> bool;
 	field_body_read : tclass_field -> unit;
 	declared_meta_read : tclass -> unit;
 	define_type : 'value -> string option -> unit;
@@ -124,6 +126,7 @@ let null_api () = {
 	is_building = (fun () -> die "Macro API accessed after compilation cleanup" __LOC__);
 	partially_built_class_read = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	class_built_by_expansion = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
+	is_local_class = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	field_body_read = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	declared_meta_read = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	define_type = (fun _ _ -> die "Macro API accessed after compilation cleanup" __LOC__);
@@ -286,23 +289,27 @@ let meta_written m () =
 
 (* The functions of the API of the running macro expansion used by the
    encoders (see compiler_api); [with_current_api] installs them. *)
-let current_partially_built_class_read : (tclass -> unit) ref = ref (fun _ -> ())
-let current_class_built_by_expansion : (tclass -> bool) ref = ref (fun _ -> true)
-let current_field_body_read : (tclass_field -> unit) ref = ref (fun _ -> ())
-let current_declared_meta_read : (tclass -> unit) ref = ref (fun _ -> ())
+let current_partially_built_class_read : (tclass -> unit) DomainLocal.t = DomainLocal.make (fun () -> (fun _ -> ()))
+let current_class_built_by_expansion : (tclass -> bool) DomainLocal.t = DomainLocal.make (fun () -> (fun _ -> true))
+let current_is_local_class : (tclass -> bool) DomainLocal.t = DomainLocal.make (fun () -> (fun _ -> false))
+let current_field_body_read : (tclass_field -> unit) DomainLocal.t = DomainLocal.make (fun () -> (fun _ -> ()))
+let current_declared_meta_read : (tclass -> unit) DomainLocal.t = DomainLocal.make (fun () -> (fun _ -> ()))
 
 let with_current_api api f =
-	let old = (!current_partially_built_class_read,!current_class_built_by_expansion,!current_field_body_read,!current_declared_meta_read) in
-	current_partially_built_class_read := api.partially_built_class_read;
-	current_class_built_by_expansion := api.class_built_by_expansion;
-	current_field_body_read := api.field_body_read;
-	current_declared_meta_read := api.declared_meta_read;
+	let old = ((DomainLocal.get current_partially_built_class_read),(DomainLocal.get current_class_built_by_expansion),(DomainLocal.get current_field_body_read),(DomainLocal.get current_declared_meta_read)) in
+	DomainLocal.set current_partially_built_class_read (api.partially_built_class_read);
+	DomainLocal.set current_class_built_by_expansion (api.class_built_by_expansion);
+	let old_local = DomainLocal.get current_is_local_class in
+	DomainLocal.set current_is_local_class api.is_local_class;
+	DomainLocal.set current_field_body_read (api.field_body_read);
+	DomainLocal.set current_declared_meta_read (api.declared_meta_read);
 	Std.finally (fun () ->
 		let (a,b,c,d) = old in
-		current_partially_built_class_read := a;
-		current_class_built_by_expansion := b;
-		current_field_body_read := c;
-		current_declared_meta_read := d
+		DomainLocal.set current_partially_built_class_read (a);
+		DomainLocal.set current_class_built_by_expansion (b);
+		DomainLocal.set current_is_local_class old_local;
+		DomainLocal.set current_field_body_read (c);
+		DomainLocal.set current_declared_meta_read (d)
 	) f ()
 
 (* Typing is done: the onAfterTyping callbacks run (whole-program reads,
@@ -316,7 +323,7 @@ let is_typing_done com = !typing_done || com.Common.stage >= Common.CTypingDone
 let check_type_caches : (Common.context -> unit) ref = ref (fun _ -> ())
 
 (* The classes whose build the running macro expansion forced. *)
-let expansion_built : tclass list ref = ref []
+let expansion_built : tclass list DomainLocal.t = DomainLocal.make (fun () -> [])
 
 module MacroApiImpl(InterpImpl:InterpApi) = struct
 
@@ -1146,7 +1153,9 @@ let vopt f v = match v with
 	| None -> vnull
 	| Some v -> f v
 
-let encode_meta ?(on_read=(fun () -> ())) ?(on_write=(fun () -> ())) m set =
+(* [local]: whether the metadata belongs to what the running expansion builds
+   (changing it then touches nothing the macros share) *)
+let encode_meta ?(on_read=(fun () -> ())) ?(on_write=(fun () -> ())) ?(local=(fun () -> false)) m set =
 	let meta = ref m in
 	encode_obj [
 		"get", vfun0 (fun() ->
@@ -1155,7 +1164,7 @@ let encode_meta ?(on_read=(fun () -> ())) ?(on_write=(fun () -> ())) m set =
 		);
 		"add", vfun3 (fun k vl p ->
 			on_write ();
-			!EvalValue.on_shared_state ();
+			if not (local ()) then (!EvalValue.on_shared_state ());
 			let el = List.map decode_expr (decode_array vl) in
 			meta := (Meta.from_string (decode_string k), el, decode_pos p) :: !meta;
 			set (!meta);
@@ -1168,7 +1177,7 @@ let encode_meta ?(on_read=(fun () -> ())) ?(on_write=(fun () -> ())) m set =
 		);
 		"remove", vfun1 (fun k ->
 			on_write ();
-			!EvalValue.on_shared_state ();
+			if not (local ()) then (!EvalValue.on_shared_state ());
 			let k = Meta.from_string (decode_string k) in
 			meta := List.filter (fun (m,_,_) -> m <> k) (!meta);
 			set (!meta);
@@ -1226,7 +1235,7 @@ and encode_tabstract a =
 			c.cl_build_header ();
 			begin match (TAccess.build c) with
 			| Built -> ()
-			| _ -> !current_partially_built_class_read c
+			| _ -> (DomainLocal.get current_partially_built_class_read) c
 			end;
 			if !DepRecord.enabled then DepRecord.record_type c.cl_path "members"
 		| None ->
@@ -1268,7 +1277,7 @@ and encode_cfield f =
 		"params", encode_type_params f.cf_params;
 		"meta", encode_meta f.cf_meta (fun m -> f.cf_meta <- m);
 		"expr", vfun0 (fun() ->
-			!current_field_body_read f;
+			(DomainLocal.get current_field_body_read) f;
 			force_field_body f;
 			(match f.cf_expr with None -> vnull | Some e -> encode_texpr e)
 		);
@@ -1335,7 +1344,7 @@ and encode_tclass c =
 	let build () =
 		begin match protect_typing (fun () -> TAccess.build c) with
 		| Built -> ()
-		| _ -> !current_partially_built_class_read c
+		| _ -> (DomainLocal.get current_partially_built_class_read) c
 		end;
 		if !DepRecord.enabled then DepRecord.record_type c.cl_path "members"
 	in
@@ -1343,10 +1352,10 @@ and encode_tclass c =
 	(* the signatures of the fields given to the macro *)
 	let fields l = if !DepRecord.enabled then List.iter (fun cf -> DepRecord.record_field c cf "sig") l; l in
 	let meta = match c.cl_header_meta with
-		| Some declared when not (!current_class_built_by_expansion c) ->
+		| Some declared when not ((DomainLocal.get current_class_built_by_expansion) c) ->
 			(* additions and removals go to the class's metadata as well *)
 			let view = ref declared in
-			encode_meta ~on_read:(fun () -> !current_declared_meta_read c) ~on_write declared (fun m ->
+			encode_meta ~on_read:(fun () -> (DomainLocal.get current_declared_meta_read) c) ~on_write ~local:(fun () -> (DomainLocal.get current_is_local_class) c) declared (fun m ->
 				let added = List.filter (fun e -> not (List.memq e !view)) m in
 				let removed = List.filter (fun e -> not (List.memq e m)) !view in
 				let update l = added @ List.filter (fun e -> not (List.memq e removed)) l in
@@ -1355,7 +1364,7 @@ and encode_tclass c =
 				view := m
 			)
 		| _ ->
-			encode_meta ~on_write c.cl_meta (fun m -> c.cl_meta <- m)
+			encode_meta ~on_write ~local:(fun () -> (DomainLocal.get current_is_local_class) c) c.cl_meta (fun m -> c.cl_meta <- m)
 	in
 	let members f = encode_lazy (AtomicLazy.from_fun (fun () -> build (); f ())) in
 	encode_mtype ~meta (TClassDecl c) [
@@ -2460,7 +2469,7 @@ let macro_api ccom get_api =
 				c.cl_build_header ();
 				begin match TAccess.build c with
 				| Built -> ()
-				| _ -> !current_partially_built_class_read c
+				| _ -> (DomainLocal.get current_partially_built_class_read) c
 				end
 			| _ -> ()
 			end;
@@ -2508,9 +2517,9 @@ let macro_api ccom get_api =
 					c.cl_build_header ();
 					begin match (TAccess.build c) with
 					| Built -> ()
-					| _ -> !current_partially_built_class_read c
+					| _ -> (DomainLocal.get current_partially_built_class_read) c
 					end;
-					expansion_built := c :: !expansion_built
+					DomainLocal.set expansion_built (c :: (DomainLocal.get expansion_built))
 				| TAbstract({a_impl = Some c},_) ->
 					loop (TInst(c,[]))
 				| TType(td,tl) ->

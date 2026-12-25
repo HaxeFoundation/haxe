@@ -26,7 +26,7 @@ let no_field =
 	vnull
 
 let proto_field_direct proto name =
-	proto.pfields.(get_proto_field_index_raise proto name)
+	get_static proto (get_proto_field_index_raise proto name)
 
 let rec proto_field_raise proto name =
 	try proto_field_direct proto name
@@ -62,7 +62,7 @@ let field_raise v f =
 	| VPrototype proto ->
 		begin match proto_field_raise proto f with
 		| VFunction _ | VFieldClosure _ as v -> v
-		| _ -> !on_shared_state (); fresh_statics proto; proto_field_raise proto f
+		| _ -> if is_shared_static_name proto f then !on_shared_state (); fresh_statics proto; proto_field_raise proto f
 		end
 	| VArray va ->
 		if f = key_length then vint (va.alength)

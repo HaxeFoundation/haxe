@@ -277,7 +277,12 @@ and context = {
 	detail_times : bool;
 	builtins : builtins;
 	debug : debug;
-	mutable curapi : value MacroApi.compiler_api;
+	(* the API of the expansion running on each domain (macros can run on
+	   several domains), the last one set for a domain that has none, and the
+	   generation of the values (see [clear_curapi]) *)
+	mutable curapi_default : value MacroApi.compiler_api;
+	curapi_local : (int * value MacroApi.compiler_api) option DomainLocal.t;
+	mutable curapi_generation : int;
 	(* with the id of the module the type had when added: the compilation server can
 	   reuse the same object for a retyped module (grafting) *)
 	mutable type_cache : (Type.module_type * int) IntMap.t;
@@ -330,10 +335,34 @@ let s_debug_state = function
 	| DbgNext _ -> "DbgNext"
 	| DbgFinish _ -> "DbgFinish"
 
+let curapi ctx =
+	match DomainLocal.get ctx.curapi_local with
+	| Some (g,api) when g = ctx.curapi_generation -> api
+	| _ -> ctx.curapi_default
+
+let set_curapi ctx api =
+	DomainLocal.set ctx.curapi_local (Some (ctx.curapi_generation,api));
+	ctx.curapi_default <- api
+
+(* The API of every domain becomes [api] (the values of the other domains are
+   left as they are, but not used any more). *)
+let clear_curapi ctx api =
+	ctx.curapi_generation <- ctx.curapi_generation + 1;
+	ctx.curapi_default <- api
+
 (* Misc *)
 
+(* Creates the evaluation state of the current thread (set by EvalMain): a
+   context created by a domain typing in parallel is also used by the others. *)
+let create_thread_eval : (context -> eval) ref = ref (fun _ -> raise Not_found)
+
 let get_eval ctx =
-	Thread_local_storage.get_exn ctx.eval
+	match Thread_local_storage.get_opt ctx.eval with
+	| Some eval -> eval
+	| None ->
+		let eval = !create_thread_eval ctx in
+		Thread_local_storage.set ctx.eval eval;
+		eval
 
 let current_thread_id ctx =
 	(get_eval ctx).thread.thread_id
@@ -376,7 +405,7 @@ let instance_fields i =
 
 let proto_fields proto =
 	IntMap.fold (fun name key acc ->
-		(name,proto.pfields.(key)) :: acc
+		(name,get_static proto key) :: acc
 	) proto.pnames []
 
 (* Exceptions *)
