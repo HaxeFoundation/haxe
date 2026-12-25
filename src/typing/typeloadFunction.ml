@@ -272,8 +272,8 @@ let add_constructor ctx_c c force_constructor p =
 				tf_expr = super_call;
 			}) (TFun (List.map (fun (v,c) -> v.v_name, c <> None, v.v_type) vars,ctx.t.tvoid)) p in
 			cf.cf_expr <- Some constr;
-			cf.cf_type <- t;
 			unify ctx t constr.etype p;
+			cf.cf_type <- t;
 			t
 		in
 		begin match declared with
