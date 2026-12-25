@@ -643,6 +643,7 @@ module Printer = struct
 		| MDepFromMacro -> "MDepFromMacro"
 		| MDepFromMacroInclude -> "MDepFromMacroInclude"
 		| MDepFromMacroDefine -> "MDepFromMacroDefine"
+		| MDepFromMacroMeta -> "MDepFromMacroMeta"
 
 	let s_module_tainting_reason = function
 		| CheckDisplayFile -> "check_display_file"

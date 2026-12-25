@@ -320,6 +320,10 @@ let add_dependency ?(skip_postprocess=false) m mdep = function
 	| origin ->
 		if m != null_module && mdep != null_module && (m.m_path != mdep.m_path || m.m_extra.m_sign != mdep.m_extra.m_sign) then begin
 			Mutex.protect add_dependency_mutex (fun () ->
+				let origin = match PMap.find mdep.m_id m.m_extra.m_deps with
+					| {md_origin = MDepFromMacroMeta} -> MDepFromMacroMeta
+					| _ | exception Not_found -> origin
+				in
 				m.m_extra.m_deps <- PMap.add mdep.m_id (create_dependency mdep origin) m.m_extra.m_deps;
 				(* In case the module is cached, we'll have to run post-processing on it again (issue #10635) *)
 				if not skip_postprocess then m.m_extra.m_processed <- 0

@@ -346,12 +346,16 @@ let check_module sctx com m_path m_extra p =
 		if file_time f.NodeGraph.f_path = f.f_time then
 			f.f_decls
 		else
-			(* changed: parsed again, the parse is cached for typing *)
+			(* changed: parsed again, the parse is cached for typing; a syntax
+			   error is the error of the compilation, as when typing reads the
+			   file, before anything is typed (the modules typed before it would be
+			   typed again by the next compilation) *)
 			try
 				let rfile,_,_,parsed,_,_ = TypeloadParse.parse_module' com f.f_module p in
 				Some (NodeGraph.decl_table rfile.ClassPaths.file parsed)
-			with _ ->
-				None
+			with
+			| Parser.Error _ as e when com.display.dms_kind = DMNone -> raise e
+			| _ -> None
 	in
 	(* Module [path] of the macro context [msign], checked through its graph:
 	   its file did not change, nor what its computations read. A module found
@@ -526,7 +530,7 @@ let check_module sctx com m_path m_extra p =
 				with Not_found ->
 					raise (Dirty (DependencyNotCached mpath))
 				in
-				if traced && sign = own_sign && m2_extra.m_kind = MCode then
+				if traced && sign = own_sign && m2_extra.m_kind = MCode && mdep.md_origin <> MDepFromMacroMeta then
 					()
 				(* the macros that ran: what they executed is in the graph *)
 				else if traced && sign <> own_sign && m2_extra.m_kind = MMacro then
@@ -760,9 +764,57 @@ let ensure_macro_setup sctx =
 		MacroContext.on_macro_context_created := (fun mcom -> if sctx.is_server then watch_directories sctx mcom);
 	end
 
+(* The state of the modules of the cache after the previous request, and
+   whether the compilation of the current one failed (see [cleanup]). *)
+let module_states : (int,module_cache_state * int * int * (int,module_dep) PMap.t) Hashtbl.t = Hashtbl.create 0
+let request_failed = ref false
+(* the interpreter of the macros when the state was saved *)
+let state_interp : Obj.t option ref = ref None
+
 let cleanup sctx =
 	Typecore.restore_core_docs ();
+	(* what a compilation that stopped left to do, which would keep it alive *)
+	Hashtbl.reset TypeloadParse.preparsed;
+	Hashtbl.reset TAccess.pending_usings;
+	TAccess.not_ready := [];
+	TFunctions.PendingBodies.reset TFunctions.pending_bodies;
 	macro_coms := [];
+	(* After a compilation that failed, the modules it did not type again get
+	   back the state they had before (their validity, the mark of their check,
+	   whether they were post-processed, their dependencies): what it found
+	   invalid is checked again by the next compilation, where the error may be
+	   undone. A module whose objects it changed (typed again, grafted) cannot be
+	   reused. When the interpreter of the macros is not the one of the state
+	   saved, what the expansions of the modules kept left in it is lost: they
+	   keep the state the compilation left. The state is saved after every
+	   request. *)
+	let touched = Graft.take_touched () in
+	let interp = Option.map Obj.repr !MacroContext.macro_interp_cache in
+	let same_interp = match interp, !state_interp with Some a, Some b -> a == b | None, None -> true | _ -> false in
+	if !request_failed then begin
+		if same_interp then !MacroApi.restore_type_caches ();
+		sctx.cs#iter_modules (fun m ->
+			if Hashtbl.mem touched m.m_id then begin
+				match m.m_extra.m_cache_state with
+				| MSBad _ -> ()
+				| MSGood | MSUnknown -> m.m_extra.m_cache_state <- MSBad (ReadChanged "typed by a compilation that failed")
+			end else if same_interp then match Hashtbl.find_opt module_states m.m_id with
+				| Some (state,checked,processed,deps) ->
+					m.m_extra.m_cache_state <- state;
+					m.m_extra.m_checked <- checked;
+					m.m_extra.m_processed <- processed;
+					m.m_extra.m_deps <- deps
+				| None ->
+					()
+		)
+	end;
+	request_failed := false;
+	!MacroApi.save_type_caches ();
+	state_interp := interp;
+	Hashtbl.reset module_states;
+	sctx.cs#iter_modules (fun m ->
+		Hashtbl.replace module_states m.m_id (m.m_extra.m_cache_state,m.m_extra.m_checked,m.m_extra.m_processed,m.m_extra.m_deps)
+	);
 	begin match !MacroContext.macro_interp_cache with
 	| Some interp ->
 		(* curapi holds a reference to the typing context which we don't want to persist. Replace it with a
@@ -807,46 +859,90 @@ let assumed_graphs com =
 	List.filter (fun (g : NodeGraph.graph) -> g.assumptions <> []) (List.filter_map NodeGraph.find_opt
 		(CommonCache.get_cache_sign com :: (match com.get_macros () with Some mcom -> [CommonCache.get_cache_sign mcom] | None -> [])))
 
-(* Typing stopped on an error: it can come from a false assumption, which one
-   is not known, or from a computation the graph found valid (see
-   [NodeGraph.modules_only]). The compilation is done again with the modules
-   checked through their module dependencies only, without assumptions. *)
-let retry_if_assumed com =
+(* The preparation of the storage of the graphs of [com] and of its macro
+   context (see [NodeGraph.prepare_store]). *)
+let prepare_graphs com =
+	let store com =
+		let cc = CommonCache.get_cache com in
+		let decls_of m =
+			try Some (cc#find_file (com.part_scope.file_keys#get (Path.UniqueKey.lazy_path m.m_extra.m_file))).c_decls
+			with Not_found -> None
+		in
+		(* the version in the cache is the previous one, until the end of the compilation *)
+		let is_typed m = match cc#find_module_opt m.m_path with Some m' -> m' != m | None -> true in
+		NodeGraph.prepare_store com (resolve_for_graph com) decls_of is_typed
+	in
+	DepRecord.last_typed := [];
+	store com :: (match com.get_macros() with Some mcom -> [store mcom] | None -> [])
+
+(* The compilation is done again, knowing the new fingerprints of the nodes
+   [failed] assumed unchanged. *)
+let retry_with failed assumed =
+	List.iter (fun (key,fp) -> Hashtbl.replace NodeGraph.known_changed key fp) failed;
+	List.iter (fun g -> g.NodeGraph.assumptions <- []) assumed;
+	incr NodeGraph.attempts;
+	raise NodeGraph.Retry
+
+(* Whether the macros of the modules typed in this compilation defined the
+   types they had defined in the previous one. *)
+let same_defined_types com =
+	let cc = CommonCache.get_cache com in
+	let defined m = List.sort compare (PMap.fold (fun dep acc -> if dep.md_origin = MDepFromMacroDefine then dep.md_path :: acc else acc) m.m_extra.m_deps []) in
+	com.module_lut#fold (fun path m same -> same && match cc#find_module_opt path with
+		| Some m' -> m' == m || defined m' = defined m
+		| None -> true
+	) true
+
+(* Typing reported errors. They can come from an assumption of early cutoff
+   that does not hold: when typing went to its end, the assumptions are
+   checked as when the compilation succeeds, and the compilation is done
+   again with the graph, knowing the new fingerprints, if one failed. They can
+   also come from a computation the graph finds valid that fails when typed
+   again, through what it does not record (a macro reading what another
+   expansion left), and a cold compilation reports the errors of what reads
+   it ([NodeGraph.modules_only]): unless the modules typed have the nodes
+   they had and defined the same types (what the other modules read is the
+   same), the compilation is done again with the modules checked through
+   their module dependencies only, without assumptions, and without grafting
+   (every module depending on a module typed again is typed again), so that it
+   leaves the cache as it was when it fails too, and the next compilation
+   types what changed only ([stopped]: typing stopped in the middle, the
+   assumptions cannot be checked). *)
+let retry_if_assumed ?(stopped=false) com =
+	request_failed := true;
 	if !NodeGraph.graph_used && not !NodeGraph.modules_only && not !NodeGraph.display_request && com.display.dms_kind = DMNone then begin
-		List.iter (fun g -> g.NodeGraph.assumptions <- []) (assumed_graphs com);
-		NodeGraph.modules_only := true;
-		NodeGraph.graph_used := false;
-		raise NodeGraph.Retry
+		let assumed = assumed_graphs com in
+		let failed,same = if stopped then [],false else
+			try
+				let prepared = prepare_graphs com in
+				List.concat_map (fun (failed,_,_) -> failed ()) prepared,
+				List.for_all (fun (_,same,_) -> same ()) prepared && same_defined_types com
+			with _ ->
+				[],false
+		in
+		if failed <> [] then retry_with failed assumed;
+		List.iter (fun g -> g.NodeGraph.assumptions <- []) assumed;
+		if not same then begin
+			NodeGraph.modules_only := true;
+			NodeGraph.graph_used := false;
+			Graft.enabled := false;
+			raise NodeGraph.Retry
+		end
 	end
 
 let store_graph com =
 	if Common.has_error_to_report com then retry_if_assumed com;
 	let assumed = assumed_graphs com in
 	if com.sctx.is_server && com.display.dms_full_typing && com.display.dms_populate_cache && not (Common.has_error_to_report com) then begin
-		let store com =
-			let cc = CommonCache.get_cache com in
-			let decls_of m =
-				try Some (cc#find_file (com.part_scope.file_keys#get (Path.UniqueKey.lazy_path m.m_extra.m_file))).c_decls
-				with Not_found -> None
-			in
-			(* the version in the cache is the previous one, until the end of the compilation *)
-			let is_typed m = match cc#find_module_opt m.m_path with Some m' -> m' != m | None -> true in
-			NodeGraph.prepare_store com (resolve_for_graph com) decls_of is_typed
-		in
-		DepRecord.last_typed := [];
 		Timer.time com.timer_ctx ["server";"query graph"] (fun () ->
-			let prepared = store com :: (match com.get_macros() with Some mcom -> [store mcom] | None -> []) in
+			let prepared = prepare_graphs com in
 			(* the graph is stored only if the assumptions held: otherwise the
 			   compilation is done again, knowing the new fingerprints of the
 			   nodes that changed, with the graph of the previous compilation *)
-			let failed = List.concat_map (fun (failed,_) -> failed ()) prepared in
-			if failed <> [] then begin
-				List.iter (fun (key,fp) -> Hashtbl.replace NodeGraph.known_changed key fp) failed;
-				List.iter (fun g -> g.NodeGraph.assumptions <- []) assumed;
-				incr NodeGraph.attempts;
-				raise NodeGraph.Retry
-			end;
-			List.iter (fun (_,apply) -> apply ()) prepared
+			let failed = List.concat_map (fun (failed,_,_) -> failed ()) prepared in
+			if failed <> [] then retry_with failed assumed;
+			request_failed := false;
+			List.iter (fun (_,_,apply) -> apply ()) prepared
 		) ();
 		(* the edges, once the server answered (before the maintenance tasks,
 		   which empty the expressions of cached fields) *)

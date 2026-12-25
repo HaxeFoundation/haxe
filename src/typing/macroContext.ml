@@ -814,7 +814,6 @@ let create_macro_interp api mctx =
 		(* The macros called after an error still run: which ones come after it
 		   depends on the order of typing. *)
 		Mutex.protect macro_errors_mutex (fun () -> macro_errors := err.err_pos :: !macro_errors);
-		macro_interp_cache := None;
 		on_error err
 	);
 	com2.warning <- CompilerMessage.default_warning_handler com2;
@@ -990,7 +989,10 @@ let do_call_macro com api cpath name args p =
 
 let load_macro ctx com mctx api display cpath f p =
 	let meth,mloaded = load_macro'' com mctx display cpath f p in
-	if display then add_dependency ctx.m.curmod mloaded MDepFromMacro;
+	if display then begin
+		add_dependency ctx.m.curmod mloaded MDepFromMacro;
+		if !DepRecord.enabled then DepRecord.record (s_type_path cpath) "exec-init"
+	end;
 	let _,_,{cl_path = cpath},mfield = meth in
 	let call args =
 		add_dependency ctx.m.curmod mloaded MDepFromMacro;

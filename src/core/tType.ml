@@ -433,6 +433,8 @@ and module_dep_origin =
 	| MDepFromMacroInclude
 	(* Modules created via Compiler.defineType or Compiler.defineModule will be added as dependency to their "parent" module with this origin. *)
 	| MDepFromMacroDefine
+	(* A macro running for the dependency changed the metadata of a type of the module. *)
+	| MDepFromMacroMeta
 
 and module_dep = {
 	md_sign : Digest.t;

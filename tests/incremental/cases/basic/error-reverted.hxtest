@@ -1,6 +1,6 @@
 # A compilation that fails after typing again the modules depending on a
-# changed one leaves them as they were: going back to the sources of the last
-# compilation that succeeded types nothing again.
+# changed one: going back to the sources of the last compilation that succeeded
+# only types again the modules the failed one had typed.
 === initial
 @expect-output 3
 --- Main.hx
@@ -38,7 +38,7 @@ class Other {
 
 === back to the sources of the initial step
 @expect-output 3
-@expect-retyped
+@expect-retyped Base Other User
 --- Base.hx
 class Base {
 	public var a = 1;

@@ -278,11 +278,14 @@ let haxe_float f p =
 let current_macro_module : (unit -> module_def) ref = ref (fun () -> null_module)
 
 (* A macro changing the metadata of a type of another module than the one it runs for: the type
-   must be typed again when that module is, since typing it again drops the change. *)
+   must be typed again when that module is, since typing it again drops the change.
+   The computation running the macro depends on the module of the type for the same reason. *)
 let meta_written m () =
 	let cur = !current_macro_module () in
-	if cur != m && cur.m_extra.m_kind = MCode && m.m_extra.m_kind = MCode then
-		add_dependency m cur MDepFromMacro
+	if cur != m && m.m_extra.m_kind = MCode then begin
+		if cur.m_extra.m_kind = MCode then add_dependency m cur MDepFromMacroMeta;
+		if !DepRecord.enabled then DepRecord.record (s_type_path m.m_path) "generic"
+	end
 
 (* ------------------------------------------------------------------------------------------------------------- *)
 (* Our macro api functor *)
@@ -321,6 +324,12 @@ let is_typing_done com = !typing_done || com.Common.stage >= Common.CTypingDone
 (* -D macro-state-check: the values of the type caches given in this
    compilation are unchanged once typing is done *)
 let check_type_caches : (Common.context -> unit) ref = ref (fun _ -> ())
+
+(* The values given by the builds of the modules kept by the server ([haxe.macro.TypeCache]): saved
+   after each request, and given back when a compilation failed (it replaced the value of the types it
+   typed again, whose previous version is kept). *)
+let save_type_caches : (unit -> unit) ref = ref (fun () -> ())
+let restore_type_caches : (unit -> unit) ref = ref (fun () -> ())
 
 (* The classes whose build the running macro expansion forced. *)
 let expansion_built : tclass list DomainLocal.t = DomainLocal.make (fun () -> [])
@@ -2015,6 +2024,17 @@ type type_cache_entry = {
 let type_caches : (string,(string,type_cache_entry) Hashtbl.t) Hashtbl.t = Hashtbl.create 0
 let type_caches_computed : (string * string,int * value * DepRecord.dep list) Hashtbl.t = Hashtbl.create 0
 let type_caches_mutex = Mutex.create ()
+
+let () =
+	let saved = Hashtbl.create 0 in
+	let copy src dst =
+		Mutex.protect type_caches_mutex (fun () ->
+			Hashtbl.reset dst;
+			Hashtbl.iter (fun id h -> Hashtbl.replace dst id (Hashtbl.copy h)) src
+		)
+	in
+	save_type_caches := (fun () -> copy type_caches saved);
+	restore_type_caches := (fun () -> copy saved type_caches)
 
 let state_check com = Common.defined com Define.MacroStateCheck
 

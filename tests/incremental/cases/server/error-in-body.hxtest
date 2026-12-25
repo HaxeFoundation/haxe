@@ -1,0 +1,55 @@
+# An error in the body of a method changes nothing that the other modules read:
+# they are not typed again to look for more errors. When the error changes what
+# they read, they are.
+@targets interp js
+
+=== initial
+@expect-output 1 2
+--- Main.hx
+class Main {
+	static function main() trace(User.f() + " " + Dep.g());
+}
+--- User.hx
+class User {
+	public static function f():Int return Dep.f();
+}
+--- Dep.hx
+class Dep {
+	public static function f():Int return 1;
+	public static function g():Int return 2;
+}
+
+=== error in a body
+@expect-error String should be Int
+@expect-retyped Dep
+--- Dep.hx
+class Dep {
+	public static function f():Int return "1";
+	public static function g():Int return 2;
+}
+
+=== undone
+@expect-output 3 2
+@expect-retyped Dep
+--- Dep.hx
+class Dep {
+	public static function f():Int return 3;
+	public static function g():Int return 2;
+}
+
+=== another error, in a signature that User reads
+@expect-error Float should be Int
+@expect-error String should be Float
+--- Dep.hx
+class Dep {
+	public static function f():Float return "1";
+	public static function g():Int return 2;
+}
+
+=== fixed
+@expect-output 4 2
+--- Dep.hx
+class Dep {
+	public static function f():Int return 4;
+	public static function g():Int return 2;
+}

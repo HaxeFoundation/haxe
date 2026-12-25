@@ -296,7 +296,8 @@ let macro_node_checked sign n a b =
    is the file a lookup of [path] finds ("" if none), [decls_of m] the
    declarations [m] was typed from, [is_typed m] whether [m] was typed by this
    compilation. The result checks the assumptions of the compilation (the
-   nodes that failed, with their new fingerprint), and stores. *)
+   nodes that failed, with their new fingerprint), tells whether the modules
+   typed have the nodes they had, and stores. *)
 let prepare_store com resolve decls_of is_typed =
 	flush ();
 	let sign = CommonCache.get_cache_sign com in
@@ -439,6 +440,18 @@ let prepare_store com resolve decls_of is_typed =
 					end
 			) g.assumptions
 		end
+	in
+	let same_nodes () =
+		let i = ref (-1) in
+		List.for_all (fun (m,_) ->
+			incr i;
+			let fps,_,_ = computed.(!i) in
+			match Hashtbl.find_opt g.module_nodes m.m_path with
+			| None -> false
+			| Some nodes ->
+				List.for_all (fun (key,fp) -> match Hashtbl.find_opt g.nodes key with Some n -> n.n_fp = Some fp | None -> false) fps
+				&& List.for_all (fun n -> n.n_fp = None || List.mem_assoc n.n_key fps) nodes
+		) modules
 	in
 	(* the computations kept from the previous compilation (bodies not typed
 	   again): they keep what they read *)
@@ -642,7 +655,7 @@ let prepare_store com resolve decls_of is_typed =
 	if trace then
 		trace_line (Printf.sprintf "[graph] stored %d modules, %d nodes" (List.length modules) (Hashtbl.length g.nodes))
 	in
-	failed_assumptions,apply
+	failed_assumptions,same_nodes,apply
 
 (* Validation, before typing *)
 
