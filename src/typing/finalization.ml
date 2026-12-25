@@ -75,10 +75,12 @@ let get_main ctx main_module types =
 
 let finalize ctx =
 	run_stages ctx.g StageFinal ("final",[]);
+	if not ctx.com.is_macro_context then !MacroApi.check_type_caches ctx.com;
 	match ctx.com.callbacks#get_after_typing with
 		| [] ->
 			()
 		| fl ->
+			MacroApi.typing_done := true;
 			let rec loop handled_types =
 				let all_types = ctx.com.module_lut#fold (fun _ m acc -> m.m_types @ acc) [] in
 				match (List.filter (fun mt -> not (List.memq mt handled_types)) all_types) with

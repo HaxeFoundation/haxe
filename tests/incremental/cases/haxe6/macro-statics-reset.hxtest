@@ -1,4 +1,4 @@
-# Plan phase 7, item 4: macro statics are reset for every expansion.
+# Macro statics are reset for every expansion.
 === initial
 @expect-output 0 0
 --- Main.hx

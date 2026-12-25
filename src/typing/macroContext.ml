@@ -233,6 +233,7 @@ let make_macro_com_api com mcom p =
 		get_build_fields = (fun() ->
 			bad_stage ()
 		);
+		is_building = (fun () -> false);
 		partially_built_class_read = (fun _ -> ());
 		class_built_by_expansion = (fun _ -> true);
 		field_body_read = (fun _ -> ());
@@ -530,6 +531,7 @@ let make_macro_api ctx mctx p =
 			| None -> Interp.vnull
 			| Some (_,_,fields) -> Interp.encode_array (List.map Interp.encode_field fields)
 		);
+		MacroApi.is_building = (fun () -> ctx.c.get_build_infos() <> None);
 		MacroApi.define_type = (fun v mdep ->
 			let cttype = mk_type_path ~sub:"TypeDefinition" (["haxe";"macro"],"Expr") in
 			let mctx = (match ctx.g.macros with None -> die "" __LOC__ | Some (_,mctx) -> mctx) in
@@ -1188,6 +1190,19 @@ let call_init_macro com mctx e =
 	in
 
 	let mctx, (margs,_,mclass,mfield), call = load_macro mctx com mctx api false path meth p in
+	let call args =
+		(* what the initialization macro writes to statics that are reset is lost *)
+		let old_lost = !EvalValue.lost_write in
+		EvalValue.lost_write := (fun proto i ->
+			let name = IntMap.fold (fun name j acc -> if i = j then EvalHash.rev_hash name else acc) proto.EvalValue.pnames "?" in
+			com.warning WMacroStaticReset [] (Printf.sprintf "%s.%s is written by this initialization macro but reset for every macro expansion: declare it @:persistent to keep its value" (EvalHash.rev_hash proto.EvalValue.ppath) name) p
+		);
+		DomainLocal.set EvalValue.init_macro_call true;
+		Std.finally (fun () ->
+			DomainLocal.set EvalValue.init_macro_call false;
+			EvalValue.lost_write := old_lost
+		) call args
+	in
 	ignore(call_macro mctx args margs call p);
 	mctx
 

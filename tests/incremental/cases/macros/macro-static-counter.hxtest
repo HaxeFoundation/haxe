@@ -1,8 +1,7 @@
 # A macro hands out ids from a static counter. The ids depend on which
 # expansions ran in the current compilation, so a warm compilation that does
 # not re-expand everything differs from a cold one. Haxe 6 resets macro statics
-# for every expansion (plan phase 7, item 4).
-@known-failure macro statics keep their state across server compilations (macro static isolation, Haxe 6)
+# for every expansion.
 === initial
 @expect-success
 --- Main.hx
