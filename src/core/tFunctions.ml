@@ -368,9 +368,14 @@ let lazy_force_hook : ((unit -> t) -> t) DomainLocal.t = DomainLocal.make (fun (
 (* Called when the placeholder type of a lazy being computed is read
    (instrumentation of order-dependent typing, see WTypingOrder). *)
 let lazy_processing_read_hook : (tlazy ref -> unit) ref = ref (fun _ -> ())
-(* Whether the type of a lazy being processed is already fully determined
-   (set by the typer). *)
-let lazy_processing_complete_hook : (t -> bool) ref = ref (fun _ -> false)
+
+(* Whether nothing is left to infer in [t]. *)
+let rec is_full_type t =
+	match t with
+	| TFun (args,ret) -> is_full_type ret && List.for_all (fun (_,_,t) -> is_full_type t) args
+	| TMono r -> (match r.tm_type with None -> false | Some t -> is_full_type t)
+	| TAbstract(_,tl) | TInst(_,tl) | TEnum(_,tl) | TType(_,tl) -> List.for_all is_full_type tl
+	| TLazy _ | TDynamic _ | TAnon _ -> true
 
 (* The lazy types being forced, with the domain forcing them. *)
 let forcing_lazies : (tlazy ref * Domain.id) list ref = ref []
@@ -424,7 +429,7 @@ let rec lazy_type_parallel f =
 		let waited = TypingLock.without (fun () -> Mutex.protect Claims.mutex (fun () ->
 			(* going on reads the type as it is: the final one once it is fully
 			   determined, as on one domain *)
-			let safe () = match !f with LProcessing t -> !lazy_processing_complete_hook t | _ -> false in
+			let safe () = match !f with LProcessing t -> is_full_type t | _ -> false in
 			Claims.wait ~safe ~owner (fun () -> lazy_owner f = None)
 		)) in
 		if waited then lazy_type_parallel f else t

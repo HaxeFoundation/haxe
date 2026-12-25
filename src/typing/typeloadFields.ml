@@ -701,15 +701,6 @@ module TypeBinding = struct
 	   A field reading its own placeholder (self recursion) is fine. *)
 	let fields_being_inferred : (tlazy ref * typer * tclass_field * bool) list DomainLocal.t = DomainLocal.make (fun () -> [])
 
-	let rec is_full_type t =
-		match t with
-		| TFun (args,ret) -> is_full_type ret && List.for_all (fun (_,_,t) -> is_full_type t) args
-		| TMono r -> (match r.tm_type with None -> false | Some t -> is_full_type t)
-		| TAbstract(_,tl) | TInst(_,tl) | TEnum(_,tl) | TType(_,tl) -> List.for_all is_full_type tl
-		| TLazy _ | TDynamic _ | TAnon _ -> true
-
-	let () = TFunctions.lazy_processing_complete_hook := is_full_type
-
 	(* Pairs already reported, for the current compilation. *)
 	let reported_cycles : (int * pos * string) list ref = ref []
 	let reported_cycles_mutex = Mutex.create ()
