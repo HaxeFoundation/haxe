@@ -416,7 +416,7 @@ module TypeLevel = struct
 				let fl = Query.run header_query (fun () -> DepRecord.with_consumer (DepRecord.type_key c.cl_path) "header" c.cl_module (DepRecord.type_decl c) c.cl_pos (fun () -> TypeloadCheck.Inheritance.set_heritance ctx_c c herits p)) in
 				header_checks := Some fl;
 				c.cl_header_meta <- Some c.cl_meta;
-				c.cl_build_header <- TAccess.header_done;
+				TAccess.Header.set_done c;
 				fl
 		in
 		c.cl_build_header <- (fun () -> ignore(header ()));
@@ -922,8 +922,8 @@ let load_module ?(origin:module_dep_origin = MDepFromTyping) ctx m p =
 	try
 		load_module_now origin ctx m p
 	with Error { err_message = Module_not_found _ } when Claims.is_speculating () ->
-		(* a macro before in the order of the tasks may define it *)
-		Claims.in_order Claims.OrderMacro;
+		(* a macro holding the claim of the macros may define it *)
+		Claims.end_speculation ();
 		load_module_now origin ctx m p
 
 ;;

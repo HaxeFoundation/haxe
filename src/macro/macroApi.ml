@@ -1232,7 +1232,7 @@ and encode_tabstract a =
 	let members f = encode_lazy (AtomicLazy.from_fun (fun () ->
 		begin match a.a_impl with
 		| Some c ->
-			c.cl_build_header ();
+			TAccess.Header.demand c;
 			begin match (TAccess.build c) with
 			| Built -> ()
 			| _ -> (DomainLocal.get current_partially_built_class_read) c
@@ -1272,7 +1272,16 @@ and encode_efield f =
 and encode_cfield f =
 	encode_obj [
 		"name", encode_string f.cf_name;
-		"type", encode_lazy_type f.cf_type;
+		(* reading the type demands the field's signature; a type being inferred keeps
+		   its lazy encoding, unless another domain infers it: the macro waits for it, as
+		   on one domain it would not run meanwhile *)
+		"type", encode_lazy (AtomicLazy.from_fun (fun () -> match f.cf_type with
+			| TLazy r when (match !r with
+				| LWait _ -> true
+				| LProcessing _ -> !TypingLock.active && Mutex.protect Claims.mutex (fun () -> match lazy_owner r with Some d -> d <> Domain.self () | None -> false)
+				| LAvailable _ -> false) -> encode_lazy_type (protect_typing (fun () -> lazy_type r))
+			| t -> encode_lazy_type t
+		));
 		"isPublic", vbool (has_class_field_flag f CfPublic);
 		"params", encode_type_params f.cf_params;
 		"meta", encode_meta f.cf_meta (fun m -> f.cf_meta <- m);
@@ -1337,7 +1346,7 @@ and encode_class_kind k =
 and encode_tclass c =
 	(* the header (super class, interfaces, declared metadata) never builds the
 	   class; its members do *)
-	protect_typing c.cl_build_header;
+	protect_typing (fun () -> TAccess.Header.demand c);
 	if !DepRecord.enabled then DepRecord.record_type c.cl_path "header";
 	(* what the macro reads of the class after building it: all its fields,
 	   the constructor... (its members) *)
@@ -2466,7 +2475,7 @@ let macro_api ccom get_api =
 			(* the value is given by the build of the type *)
 			begin match mt with
 			| TClassDecl c | TAbstractDecl {a_impl = Some c} ->
-				c.cl_build_header ();
+				TAccess.Header.demand c;
 				begin match TAccess.build c with
 				| Built -> ()
 				| _ -> (DomainLocal.get current_partially_built_class_read) c
@@ -2514,7 +2523,7 @@ let macro_api ccom get_api =
 		"build_type", vfun1 (fun v ->
 			let rec loop t = match t with
 				| TInst(c,_) ->
-					c.cl_build_header ();
+					TAccess.Header.demand c;
 					begin match (TAccess.build c) with
 					| Built -> ()
 					| _ -> (DomainLocal.get current_partially_built_class_read) c

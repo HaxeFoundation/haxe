@@ -390,13 +390,12 @@ let prepare_callback = EvalMisc.prepare_callback
 
 let init ctx = ()
 
-(* The functions of the macro API that a macro running out of the order of the
-   tasks typing in parallel can call: they read the compilation, or type, which
-   waits for the order itself when it has an effect that follows it (building a
-   class with build macros, creating a module). The others read or change what
-   the macros share (messages, defined types and modules, metadata, defines,
-   resources, callbacks, the output...): the macro waits for the order of the
-   tasks first (see [Claims.speculating]). *)
+(* The functions of the macro API that a macro running without the claim of
+   the macros can call: they read the compilation, or type, which takes the
+   claim itself when it runs other macros. The others read or change what the
+   macros share (messages, defined types and modules, metadata, defines,
+   resources, callbacks, the output...): the macro takes the claim first (see
+   [Claims.speculating]). *)
 let speculative_api = [
 	"contains_display_position"; "current_pos"; "get_macro_stack"; "class_path"; "resolve_path";
 	"defined"; "defined_value"; "get_defines"; "get_type"; "get_module"; "do_parse"; "make_expr";
@@ -412,19 +411,29 @@ let speculative_api = [
 	"get_build_fields";
 ]
 
-let shared_state_api n v =
-	if List.mem n speculative_api then v
-	else match v with
-		| VFunction (f,static) -> VFunction ((fun vl -> !on_shared_state (); f vl),static)
-		| _ -> v
+(* The functions of the API that read nothing of the compilation (their
+   arguments, the position of the running expansion, a flag): they run
+   without the typing lock. They are called very often (SpaceCraft: 150000
+   calls), and taking the lock for each made the macros, which are the
+   critical path of typing, wait for the domains typing bodies. *)
+let lock_free_api = [
+	"init_macros_done"; "make_expr"; "current_pos"; "get_pos_infos"; "make_position";
+]
 
-(* Waits for the order of the tasks typing in parallel, from a macro running
-   out of it. *)
-let wait_for_order () =
-	if Claims.is_speculating () then Claims.in_order Claims.OrderMacro
+(* The functions of the API run under the typing lock: a speculating macro
+   runs without it (see [MacroContext.do_call_macro]). *)
+let shared_state_api n v =
+	match v with
+	| VFunction _ when List.mem n lock_free_api ->
+		v
+	| VFunction (f,static) ->
+		let locked vl = TypingLock.protect (fun () -> f vl) in
+		if List.mem n speculative_api then VFunction (locked,static)
+		else VFunction ((fun vl -> !on_shared_state (); locked vl),static)
+	| _ -> v
 
 let setup get_api =
-	on_shared_state := wait_for_order;
+	on_shared_state := Claims.end_speculation;
 	let api = get_api (fun() -> (EvalContext.curapi (get_ctx())).get_com()) (fun() -> (EvalContext.curapi (get_ctx()))) in
 	List.iter (fun (n,v) ->
 		Hashtbl.replace GlobalState.macro_lib n (shared_state_api n v)

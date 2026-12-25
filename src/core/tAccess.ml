@@ -74,44 +74,56 @@ let build_done c =
 			Condition.broadcast Claims.done_
 		)
 
-let with_class_claim ?(ordered=false) c f =
-	if not !TypingLock.active then
-		f ()
-	else begin
-		let me = Domain.self () in
-		let rec go () =
-			let r = TypingLock.protect (fun () ->
-				match Mutex.protect Claims.mutex (fun () -> builder_of c) with
-				| Some (d,seq) when d <> me -> `Wait (d,seq)
-				| _ -> `Done (f ())
-			) in
-			match r with
-			| `Done v ->
-				v
-			| `Wait (owner,seq) ->
-				let built = TypingLock.without (fun () -> Mutex.protect Claims.mutex (fun () ->
-					Claims.wait ~kind:Claims.WaitClass ~seq ~owner (fun () -> builder_of c = None)
-				)) in
-				if built then go () else TypingLock.protect f
-		in
-		(* a build that runs macros starts in the order of the tasks, with the
-		   claim of the macros: a macro running on another domain then gets the
-		   class built itself instead of finding its build started (the order
-		   of the macros is the one of a single domain) *)
-		if ordered then begin
-			Claims.in_order Claims.OrderBuild;
-			Claims.with_macro_claim go
-		end else
-			go ()
-	end
+(* Runs [f] (a build or the header of class [c]) without the typing lock: the
+   domain that claims [c] runs it, the others wait for it to end. The header is
+   read as soon as it is done, even while its class is built: waiting for the
+   build closes cycles of domains, broken by reading the header of a class
+   partially. *)
+let with_unlocked_claim ~is_done c f =
+	let me = Domain.self () in
+	let rec go () =
+		let r = Mutex.protect Claims.mutex (fun () ->
+			match builder_of c with
+			| _ when is_done () ->
+				`Run
+			| Some (d,seq) when d <> me ->
+				`Wait (d,seq)
+			| Some _ ->
+				`Run
+			| None ->
+				incr build_seq;
+				builders := (c,(me,!build_seq)) :: !builders;
+				`Claimed
+		) in
+		match r with
+		| `Run ->
+			f ()
+		| `Claimed ->
+			Std.finally (fun () -> build_done c) f ()
+		| `Wait (owner,seq) ->
+			let built = TypingLock.without (fun () -> Mutex.protect Claims.mutex (fun () ->
+				Claims.wait ~kind:Claims.WaitClass ~seq ~owner (fun () -> is_done () || builder_of c = None)
+			)) in
+			if built then go () else f ()
+	in
+	go ()
 
 module Header = struct
+	(* the header of [c] is computed: the domains waiting for it go on *)
+	let set_done c =
+		c.cl_build_header <- header_done;
+		if !TypingLock.active then Mutex.protect Claims.mutex (fun () -> Condition.broadcast Claims.done_)
+
 	(* The header of a class: type parameters, super class, interfaces,
 	   declared metadata. *)
 	let demand c =
 		if !DepRecord.enabled then DepRecord.record_type c.cl_path "header";
-		if c.cl_build_header != header_done then
-			with_class_claim c (fun () -> c.cl_build_header ())
+		if c.cl_build_header != header_done then begin
+			if !TypingLock.active then
+				with_unlocked_claim ~is_done:(fun () -> c.cl_build_header == header_done) c (fun () -> c.cl_build_header ())
+			else
+				c.cl_build_header ()
+		end
 
 	let super c = demand c; c.cl_super
 	let implements c = demand c; c.cl_implements
@@ -131,40 +143,10 @@ let rec has_build_macros c =
 	|| List.exists (fun (i,_) -> Meta.has Meta.AutoBuild i.cl_meta || has_build_macros i) (Header.implements c)
 	|| (match Header.super c with Some (csup,_) -> Meta.has Meta.AutoBuild csup.cl_meta || has_build_macros csup | None -> false)
 
-(* Builds a class that runs no build macro without the typing lock: the domain
-   that claims it builds it, the others wait for the build to end. *)
-let with_unlocked_build c f =
-	let me = Domain.self () in
-	let rec go () =
-		let r = Mutex.protect Claims.mutex (fun () ->
-			match builder_of c with
-			| Some (d,seq) when d <> me ->
-				`Wait (d,seq)
-			| Some _ ->
-				`Run
-			| None when c.cl_build == built ->
-				`Run
-			| None ->
-				incr build_seq;
-				builders := (c,(me,!build_seq)) :: !builders;
-				`Claimed
-		) in
-		match r with
-		| `Run ->
-			f ()
-		| `Claimed ->
-			Std.finally (fun () -> build_done c) f ()
-		| `Wait (owner,seq) ->
-			let built = TypingLock.without (fun () -> Mutex.protect Claims.mutex (fun () ->
-				Claims.wait ~kind:Claims.WaitClass ~seq ~owner (fun () -> builder_of c = None)
-			)) in
-			if built then go () else f ()
-	in
-	go ()
+let with_unlocked_build c f = with_unlocked_claim ~is_done:(fun () -> c.cl_build == built) c f
 
 let with_build_claim c f =
 	if not !TypingLock.active then f ()
-	else if has_build_macros c then with_class_claim ~ordered:true c f
 	else with_unlocked_build c f
 
 let build_state c =

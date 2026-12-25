@@ -237,29 +237,43 @@ let load_coro ctx =
 			()
 	) m.m_types
 
-(* Runs typing tasks on the domains of the compilation's pool, re-raising the
+(* The number of domains typing in parallel (-D parallel-typing=<n>, 0 or 1
+   types on one domain). By default at most 4: the macros run on one domain at
+   a time and their API calls take the typing lock, which the domains typing
+   bodies take often too; beyond a few domains, the macros, which are the
+   critical path, wait for it more than the other domains gain (SpaceCraft:
+   typing 8.8s on 4 domains, 18s on 22). *)
+let default_typing_domains = 4
+
+let typing_domains com =
+	match Define.defined_value_safe com.defines Define.ParallelTyping with
+	| "" -> min default_typing_domains (Domain.recommended_domain_count ())
+	| s -> (try int_of_string s with _ -> min default_typing_domains (Domain.recommended_domain_count ()))
+
+(* Runs typing tasks on [n] domains of the compilation's pool, re-raising the
    exception of the first failed task (in task order) once all are done. The
-   tasks are started in their order (see [Claims.in_order]). *)
-let run_parallel_tasks com stage tasks =
+   tasks are started in their order. *)
+let run_parallel_tasks com n stage tasks =
 	let results = Array.make (Array.length tasks) None in
 	let timer_ctx = com.timer_ctx in
 	let lock = TypingLock.lock in
 	let waited0 = lock.waited and waits0 = lock.waits in
 	let spec0 = Atomic.get Claims.speculations and spec_done0 = Atomic.get Claims.speculations_done in
-	let order0 = Array.copy Claims.order_waited and norder0 = Array.copy Claims.order_waits in
 	let claims0 = Array.copy Claims.waited and nclaims0 = Array.copy Claims.waits and breaks0 = Array.copy Claims.breaks in
 	Claims.start_tasks (Array.length tasks);
 	Timer.time timer_ctx ["typing";"parallel";ProgramStage.stage_name stage] (fun () ->
 		Parallel.run_with_pool com.sctx.pool (fun pool ->
+			(* the first [n] domains of the pool to start take the tasks *)
+			let started = Atomic.make 0 in
 			Parallel.on_each_domain pool (fun () ->
 				let rec loop () = match Claims.next_task () with
 					| None ->
 						()
 					| Some i ->
-						(try Claims.run_task i tasks.(i) with exc -> results.(i) <- Some (exc,Printexc.get_raw_backtrace ()));
+						(try tasks.(i) () with exc -> results.(i) <- Some (exc,Printexc.get_raw_backtrace ()));
 						loop ()
 				in
-				loop ()
+				if Atomic.fetch_and_add started 1 < n then loop ()
 			)
 		)
 	) ();
@@ -268,11 +282,8 @@ let run_parallel_tasks com stage tasks =
 		Timer.add_extra timer_ctx ("wait: " ^ name) (Claims.waited.(k) -. claims0.(k)) (Claims.waits.(k) - nclaims0.(k));
 		Timer.add_extra timer_ctx ("cycles broken: " ^ name) 0. (Claims.breaks.(k) - breaks0.(k))
 	) Claims.kind_names;
-	Timer.add_extra timer_ctx "macros out of order" 0. (Atomic.get Claims.speculations - spec0);
-	Timer.add_extra timer_ctx "macros out of order, done so" 0. (Atomic.get Claims.speculations_done - spec_done0);
-	Array.iteri (fun k name ->
-		Timer.add_extra timer_ctx ("wait: order before " ^ name) (Claims.order_waited.(k) -. order0.(k)) (Claims.order_waits.(k) - norder0.(k))
-	) Claims.order_reasons;
+	Timer.add_extra timer_ctx "macros speculating" 0. (Atomic.get Claims.speculations - spec0);
+	Timer.add_extra timer_ctx "macros speculating, done so" 0. (Atomic.get Claims.speculations_done - spec_done0);
 	Array.iter (function
 		| Some (exc,bt) -> Printexc.raise_with_backtrace exc bt
 		| None -> ()
@@ -291,9 +302,9 @@ let create com macros =
 				| None | Some "" -> None
 				| Some seed -> Some (Random.State.make [|Hashtbl.hash seed|]));
 			(* with -D fail-fast, the first error stops typing: sequential *)
-			(* on by default, off with -D parallel-typing=0 *)
-			run_parallel = (if Parallel.is_enabled () && Define.defined_value_safe com.defines Define.ParallelTyping <> "0" && not com.is_macro_context && com.display.dms_kind = DMNone && not (Common.fail_fast com) then
-				Some (run_parallel_tasks com)
+			(* on by default, off with -D parallel-typing=0 (see [typing_domains]) *)
+			run_parallel = (let n = typing_domains com in if Parallel.is_enabled () && n > 1 && not com.is_macro_context && com.display.dms_kind = DMNone && not (Common.fail_fast com) then
+				Some (run_parallel_tasks com n)
 			else
 				None);
 			retain_meta = Common.defined com Define.RetainUntypedMeta;
@@ -305,17 +316,27 @@ let create com macros =
 			t_dynamic_def = t_dynamic;
 			continuation_api = None;
 			do_macro = (fun ctx mode cpath f el p ->
-				(* an expression macro already loaded can run before the tasks before
-				   this one are done: it waits for them at its first access to what the
-				   macros share (Claims.speculating) *)
+				(* an expression or build macro runs without the claim of the
+				   macros until its first access to what the macros share
+				   (Claims.speculating) *)
 				(* expansions are not fingerprinted yet (phase 7): a node that expands a macro depends on it *)
 				if !DepRecord.enabled then DepRecord.record ("macro " ^ s_type_path cpath ^ "." ^ f) "expansion";
-				let speculate = mode = MExpr && Claims.ahead_of_order () && MacroContext.is_macro_loaded ctx cpath f in
-				if not speculate then Claims.in_order Claims.OrderMacro;
-				Claims.with_macro_claim (fun () -> TypingLock.protect (fun () ->
+				let speculate = (mode = MExpr || mode = MBuild) && !TypingLock.active in
+				(* its first call loads it with the claim: loading types its module
+				   and initializes its classes, which the macros share *)
+				if speculate && not (MacroContext.is_macro_loaded ctx cpath f) then
+					Claims.with_macro_claim (fun () -> TypingLock.protect (fun () ->
+						MacroContext.Interp.ensure_thread_eval ();
+						ignore (MacroContext.load_macro' ctx false cpath f p)
+					));
+				let run () = TypingLock.protect (fun () ->
 					if !TypingLock.active then MacroContext.Interp.ensure_thread_eval ();
 					Claims.speculate speculate (fun () -> MacroContext.type_macro ctx mode cpath f el p)
-				))
+				) in
+				(* a speculating macro touches nothing the macros share until it takes
+				   the claim of the macros: it runs on several domains at once
+				   (docs/incremental-compilation.md, §4b) *)
+				if speculate then run () else Claims.with_macro_claim run
 			);
 			do_load_macro = MacroContext.load_macro';
 			do_load_module = TypeloadModule.load_module;
