@@ -73,6 +73,9 @@ let get_main ctx main_module types =
 		let main = mk (TCall (mk (TField (emain,fmode)) ft null_pos,[])) r null_pos in
 		Some main,Some (Path.UniqueKey.lazy_path main_module.m_extra.m_file)
 
+let sorted_modules (modules : module_lut) =
+	List.sort (fun m1 m2 -> compare m1.m_path m2.m_path) (modules#fold (fun _ m acc -> m :: acc) [])
+
 let finalize ctx =
 	run_stages ctx.g StageFinal ("final",[]);
 	if not ctx.com.is_macro_context then !MacroApi.check_type_caches ctx.com;
@@ -82,7 +85,7 @@ let finalize ctx =
 		| fl ->
 			MacroApi.typing_done := true;
 			let rec loop handled_types =
-				let all_types = ctx.com.module_lut#fold (fun _ m acc -> m.m_types @ acc) [] in
+				let all_types = List.concat_map (fun m -> m.m_types) (sorted_modules ctx.com.module_lut) in
 				match (List.filter (fun mt -> not (List.memq mt handled_types)) all_types) with
 				| [] ->
 					()
@@ -189,7 +192,7 @@ let sort_types ?(warn=true) com (modules : module_lut) =
 		) c.cl_statics
 
 	in
-	let sorted_modules = List.sort (fun m1 m2 -> compare m1.m_path m2.m_path) (modules#fold (fun _ m acc -> m :: acc) []) in
+	let sorted_modules = sorted_modules modules in
 	List.iter (fun m -> List.iter loop m.m_types) sorted_modules;
 	List.rev !types, sorted_modules
 
