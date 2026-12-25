@@ -273,9 +273,18 @@ let resolve_module_file com m remap p =
 	rfile
 
 let resolve_module_file com m remap p =
-	try
-		TypingLock.protect_leaf (fun () -> com.module_to_file#find m)
-	with Not_found ->
+	match TypingLock.protect_leaf (fun () -> com.module_to_file#find_opt m) with
+	| Some rfile ->
+		begin match fst m with
+			| x :: l ->
+				(match (try PMap.find x com.package_rules with Not_found -> Forbidden) with
+				| Remap d -> remap := d :: l
+				| _ -> ())
+			| [] ->
+				()
+		end;
+		rfile
+	| None ->
 		let rfile = resolve_module_file com m remap p in
 		TypingLock.protect_leaf (fun () -> com.module_to_file#add m rfile);
 		rfile
