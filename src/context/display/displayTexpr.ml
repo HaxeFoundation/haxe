@@ -65,7 +65,7 @@ let actually_check_display_field ctx c cff p =
 	let cf = TypeloadFields.create_class_field cctx cff in
 	TypeloadFields.init_field (ctx,cctx,fctx) cff cf;
 	run_stages ctx.g StageBodies ("check_display_field",(fst c.cl_path @ [snd c.cl_path;fst cff.cff_name]));
-	ignore(follow cf.cf_type)
+	force_field_body cf
 
 let actually_check_display_field ctx c cff p =
 	let restore = match c.cl_kind with

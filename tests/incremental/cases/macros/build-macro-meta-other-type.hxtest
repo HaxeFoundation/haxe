@@ -20,7 +20,7 @@ class Trigger {}
 --- Macro.hx
 import haxe.macro.Context;
 class Macro {
-	public static function build() {
+	public static function build():Array<haxe.macro.Expr.Field> {
 		switch (Context.getType("Target")) {
 			case TInst(c, _): c.get().meta.add(":native", [macro "Renamed"], Context.currentPos());
 			case _:
@@ -33,7 +33,7 @@ class Macro {
 @expect-no-file-content out/main.js Renamed
 --- Macro.hx
 class Macro {
-	public static function build() {
+	public static function build():Array<haxe.macro.Expr.Field> {
 		return null;
 	}
 }

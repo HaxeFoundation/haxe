@@ -162,6 +162,42 @@ class System {
 			runCommand("haxelib", args);
 	}
 
+	/**
+		Applies `runci/patches/<library>.patch`, if it exists, to `library`
+		(installed with haxelib, or cloned in `dir`): third-party code annotated
+		for the Haxe 6 field typing rules until the library has them.
+	**/
+	static public function patchLibrary(library:String, ?dir:String):Void {
+		final patch = haxe.io.Path.join([cwd, "runci", "patches", library + ".patch"]);
+		if (!sys.FileSystem.exists(patch))
+			return;
+		if (dir == null)
+			dir = StringTools.trim(commandResult("haxelib", ["libpath", library]).stdout);
+		// patch does not apply LF hunks to CRLF files (git checkouts on Windows):
+		// give each file's hunks the line endings of that file
+		final lines = sys.io.File.getContent(patch).split("\r\n").join("\n").split("\n");
+		if (lines[lines.length - 1] == "")
+			lines.pop();
+		final out = new StringBuf();
+		final target = ~/^\+\+\+ b\/(.+)$/;
+		var eol = "\n";
+		for (line in lines) {
+			if (StringTools.startsWith(line, "diff --git "))
+				eol = "\n";
+			else if (target.match(line)) {
+				final file = haxe.io.Path.join([dir, target.matched(1)]);
+				eol = sys.FileSystem.exists(file) && sys.io.File.getContent(file).indexOf("\r\n") >= 0 ? "\r\n" : "\n";
+			}
+			out.add(line + eol);
+		}
+		final converted = haxe.io.Path.join([Sys.getCwd(), library + ".converted.patch"]);
+		sys.io.File.saveContent(converted, out.toString());
+		// skip a patch that is already applied (local runs)
+		if (!commandSucceed("patch", ["-p1", "-R", "--dry-run", "--binary", "-d", dir, "-i", converted]))
+			runCommand("patch", ["-p1", "-N", "--binary", "-d", dir, "-i", converted]);
+		sys.FileSystem.deleteFile(converted);
+	}
+
 	static public function haxelibInstall(library:String):Void {
 		// It could only be installed already if we're on a local machine
 		if (!isCi() && isLibraryInstalled(library))

@@ -422,6 +422,7 @@ let make_binop ctx op e1 e2 is_assign_op p =
 let find_abstract_binop_overload ctx op e1 e2 a c tl left is_assign_op p =
 	let map = apply_params a.a_params tl in
 	let make op_cf cf e1 e2 tret needs_assign swapped =
+		force_field_body cf;
 		if cf.cf_expr = None && not (has_class_field_flag cf CfExtern) then begin
 			if not (has_class_field_flag cf CfNoExpr) then Common.display_error ctx.com "Recursive operator method" p;
 			if not (Meta.has Meta.CoreType a.a_meta) then begin
@@ -874,7 +875,7 @@ let type_unop ctx op flag e with_type p =
 					loop opl
 			in
 			let fcc = loop a.a_unops in
-			ignore(follow fcc.fc_field.cf_type);
+			force_field_body fcc.fc_field;
 			begin match fcc.fc_field.cf_expr with
 			| None ->
 				mk (TUnop(op,flag,e)) fcc.fc_ret p

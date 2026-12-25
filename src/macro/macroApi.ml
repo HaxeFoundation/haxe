@@ -266,6 +266,10 @@ let meta_written m () =
 (* ------------------------------------------------------------------------------------------------------------- *)
 (* Our macro api functor *)
 
+(* Called when a macro reads a class whose build is not finished
+   (instrumentation of order-dependent typing, see WTypingOrder). *)
+let partially_built_class_read_hook : (tclass -> unit) ref = ref (fun _ -> ())
+
 module MacroApiImpl(InterpImpl:InterpApi) = struct
 
 open InterpImpl
@@ -1188,7 +1192,7 @@ and encode_cfield f =
 		"params", encode_type_params f.cf_params;
 		"meta", encode_meta f.cf_meta (fun m -> f.cf_meta <- m);
 		"expr", vfun0 (fun() ->
-			ignore (follow f.cf_type);
+			force_field_body f;
 			(match f.cf_expr with None -> vnull | Some e -> encode_texpr e)
 		);
 		"kind", encode_field_kind f.cf_kind;
@@ -1245,7 +1249,10 @@ and encode_class_kind k =
 	encode_enum IClassKind tag pl
 
 and encode_tclass c =
-	protect_typing (fun () -> ignore(c.cl_build()));
+	begin match protect_typing (fun () -> c.cl_build()) with
+	| Built -> ()
+	| _ -> !partially_built_class_read_hook c
+	end;
 	encode_mtype (TClassDecl c) [
 		"kind", encode_class_kind c.cl_kind;
 		"isExtern", vbool (has_class_flag c CExtern);

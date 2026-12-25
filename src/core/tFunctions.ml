@@ -360,10 +360,45 @@ let add_descendant c descendant =
    of the current domain (see [Common.activate_message_capture]). *)
 let lazy_force_hook : ((unit -> t) -> t) DomainLocal.t = DomainLocal.make (fun () -> (fun f -> f()))
 
+(* Called when the placeholder type of a lazy being computed is read
+   (instrumentation of order-dependent typing, see WTypingOrder). *)
+let lazy_processing_read_hook : (tlazy ref -> unit) ref = ref (fun _ -> ())
+
 let lazy_type f =
 	match !f with
-	| LAvailable t | LProcessing t -> t
+	| LAvailable t -> t
+	| LProcessing t -> !lazy_processing_read_hook f; t
 	| LWait f -> (DomainLocal.get lazy_force_hook) f
+
+(* Fields whose type is known from their declaration and whose body is not
+   typed yet, with the function typing it. Their [cf_type] is the declared type
+   itself, so that reading it never depends on whether the body was typed. *)
+module PendingBodies = Hashtbl.Make(struct
+	type t = tclass_field
+	let equal = (==)
+	let hash cf = Hashtbl.hash (cf.cf_name,cf.cf_pos.pmin)
+end)
+
+let pending_bodies : (unit -> unit) PendingBodies.t = PendingBodies.create 0
+
+let set_pending_body cf f =
+	PendingBodies.replace pending_bodies cf f
+
+(* Types the body of field [cf] if it is still pending. *)
+let force_field_body cf =
+	match PendingBodies.find_opt pending_bodies cf with
+	| Some f ->
+		PendingBodies.remove pending_bodies cf;
+		f ()
+	| None ->
+		match cf.cf_type with
+		| TLazy r ->
+			begin match !r with
+			| LWait _ | LProcessing _ -> ignore(lazy_type r)
+			| LAvailable _ -> ()
+			end
+		| _ ->
+			()
 
 let lazy_available t = LAvailable t
 let lazy_processing t = LProcessing t

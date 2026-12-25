@@ -656,14 +656,184 @@ let check_field_display ctx fctx c cf =
 
 module TypeBinding = struct
 
+	(* Fields whose type is being inferred, innermost first. A field reading the
+	   placeholder type of another field of this stack is part of a cross-field
+	   inference cycle, resolved today by typing order (a cycle error in Haxe 6).
+	   A field reading its own placeholder (self recursion) is fine. *)
+	let fields_being_inferred : (tlazy ref * typer * tclass_field * bool) list ref = ref []
+
+	let rec is_full_type t =
+		match t with
+		| TFun (args,ret) -> is_full_type ret && List.for_all (fun (_,_,t) -> is_full_type t) args
+		| TMono r -> (match r.tm_type with None -> false | Some t -> is_full_type t)
+		| TAbstract(_,tl) | TInst(_,tl) | TEnum(_,tl) | TType(_,tl) -> List.for_all is_full_type tl
+		| TLazy _ | TDynamic _ | TAnon _ -> true
+
+	(* Pairs already reported, for the current compilation. *)
+	let reported_cycles : (int * pos * string) list ref = ref []
+
+	let () = TFunctions.lazy_processing_read_hook := (fun r ->
+		match !fields_being_inferred with
+		| (r_top,ctx,cf_reader,_) :: rest when r_top != r ->
+			(* Only fields whose type is inferred from their body form an inference
+			   cycle: an annotated field's type is known from its declaration. A
+			   type already fully determined when it is read is not one either
+			   (a recursive function whose return type was set by a first `return`
+			   before the recursive call): what is bound does not change, the
+			   reader sees the final type. *)
+			let complete = match !r with LProcessing t -> is_full_type t | _ -> false in
+			begin match List.find_opt (fun (r',_,_,_) -> r' == r) rest with
+			| Some (_,_,cf_read,true) when not complete && not (List.mem (ctx.com.part_scope.compilation_step,cf_reader.cf_name_pos,cf_read.cf_name) !reported_cycles) ->
+				let step = ctx.com.part_scope.compilation_step in
+				reported_cycles := (step,cf_reader.cf_name_pos,cf_read.cf_name) :: List.filter (fun (step',_,_) -> step' = step) !reported_cycles;
+				display_error ctx.com (Printf.sprintf "%s reads the type of %s while it is being inferred (inference cycle between fields): add a type annotation to one of them" cf_reader.cf_name cf_read.cf_name) cf_reader.cf_name_pos
+			| _ ->
+				()
+			end
+		| _ ->
+			()
+	)
+
+	(* A function body without `return <expr>` (outside nested functions) has a
+	   Void return type that can be known without typing the body (Haxe 6
+	   rule): such a function does
+	   not take part in inference cycles through its return type. *)
+	let returns_value e =
+		let rec loop e = match fst e with
+			| EReturn (Some _) -> raise Exit
+			| EFunction _ -> ()
+			| _ -> Ast.iter_expr loop e
+		in
+		try loop e; false with Exit -> true
+
+	(* An argument without type hint whose default value is a literal that
+	   determines its whole type (`""`, `0`, `1.5`, `true`, `-1`) is typed by
+	   that literal at its declaration (Haxe 6 rule). A literal that
+	   only determines part of the type (`null`, `[]`) leaves the rest to the
+	   body, so the function's type is still inferred from it. *)
+	let rec literal_type basic e = match fst e with
+		| EConst (Int (_,None) | Float (_,None) | String _ | Ident ("true" | "false") as c) ->
+			(try Some (Texpr.type_constant basic c (snd e)).etype with _ -> None)
+		| EUnop (Neg,Prefix,e) | EParenthesis e -> literal_type basic e
+		| _ -> None
+
+	(* Number of reported errors when the typing of each field of [fields_being_inferred] started. *)
+	let errors_at_start : int list ref = ref []
+
+	let while_inferring r ctx cf ~inferred f =
+		fields_being_inferred := (r,ctx,cf,inferred) :: !fields_being_inferred;
+		errors_at_start := Atomic.get Common.reported_errors :: !errors_at_start;
+		Std.finally (fun () ->
+			fields_being_inferred := List.tl !fields_being_inferred;
+			errors_at_start := List.tl !errors_at_start
+		) f ()
+
+	(* Haxe 6 makes the field the unit of inference: a field's type must be fully
+	   known at the end of its own typing. Reports the field types that still
+	   contain an unbound monomorph at that point. *)
+	let check_resolved_field_type ctx cf =
+		let rec has_mono visited t = match t with
+			| TMono r ->
+				begin match r.tm_type with
+				| None -> true
+				| Some t -> has_mono visited t
+				end
+			| TInst(_,tl) | TEnum(_,tl) | TType(_,tl) | TAbstract(_,tl) ->
+				List.exists (has_mono visited) tl
+			| TFun(args,ret) ->
+				has_mono visited ret || List.exists (fun (_,_,t) -> has_mono visited t) args
+			| TAnon an ->
+				if List.memq an !visited then
+					false
+				else begin
+					visited := an :: !visited;
+					PMap.fold (fun cf acc -> acc || has_mono visited cf.cf_type) an.a_fields false
+				end
+			| TDynamic (Some t) ->
+				has_mono visited t
+			| TDynamic None | TLazy _ ->
+				false
+		in
+		(* a field whose typing reported an error is not reported again *)
+		let failed = match !errors_at_start with
+			| n :: _ -> Atomic.get Common.reported_errors > n
+			| [] -> false
+		in
+		if failed then begin
+			(* The field failed: the parts of its
+			   type that its typing could not determine become Dynamic, so that the
+			   fields using it do not report cascading errors. *)
+			let rec close visited t = match t with
+				| TMono r ->
+					begin match r.tm_type with
+					| None -> Monomorph.do_bind r t_dynamic
+					| Some t -> close visited t
+					end
+				| TInst(_,tl) | TEnum(_,tl) | TType(_,tl) | TAbstract(_,tl) ->
+					List.iter (close visited) tl
+				| TFun(args,ret) ->
+					List.iter (fun (_,_,t) -> close visited t) args;
+					close visited ret
+				| TAnon an ->
+					if not (List.memq an !visited) then begin
+						visited := an :: !visited;
+						PMap.iter (fun _ cf -> close visited cf.cf_type) an.a_fields
+					end
+				| TDynamic (Some t) ->
+					close visited t
+				| TDynamic None | TLazy _ ->
+					()
+			in
+			close (ref []) cf.cf_type
+		end else begin
+			(* Haxe 6 rule: the return type of a function argument (a callback) that
+			   nothing determined, and that appears nowhere else in the signature,
+			   is Void: the method only calls it for its effect (`f()`,
+			   `onDone(result)`). *)
+			let rec count r visited t = match t with
+				| TMono r' ->
+					if r' == r then 1 else (match r'.tm_type with Some t -> count r visited t | None -> 0)
+				| TInst(_,tl) | TEnum(_,tl) | TType(_,tl) | TAbstract(_,tl) ->
+					List.fold_left (fun acc t -> acc + count r visited t) 0 tl
+				| TFun(args,ret) ->
+					List.fold_left (fun acc (_,_,t) -> acc + count r visited t) (count r visited ret) args
+				| TAnon an ->
+					if List.memq an !visited then 0 else begin
+						visited := an :: !visited;
+						PMap.fold (fun cf acc -> acc + count r visited cf.cf_type) an.a_fields 0
+					end
+				| TDynamic (Some t) ->
+					count r visited t
+				| TDynamic None | TLazy _ ->
+					0
+			in
+			let rec callback_ret t = match t with
+				| TMono { tm_type = Some t } -> callback_ret t
+				| TAbstract ({ a_path = [],"Null" },[t]) -> callback_ret t
+				| TFun (_,ret) ->
+					let rec unbound t = match t with
+						| TMono ({ tm_type = None } as r) -> Some r
+						| TMono { tm_type = Some t } -> unbound t
+						| _ -> None
+					in
+					unbound ret
+				| _ -> None
+			in
+			begin match cf.cf_kind,cf.cf_type with
+			| Method _,TFun (args,_) ->
+				List.iter (fun (_,_,t) -> match callback_ret t with
+					| Some r when count r (ref []) cf.cf_type = 1 -> Monomorph.do_bind r ctx.t.tvoid
+					| _ -> ()
+				) args
+			| _ ->
+				()
+			end;
+			if has_mono (ref []) cf.cf_type then
+				display_error ctx.com (Printf.sprintf "The type of %s is not fully inferred (%s), add a type annotation" cf.cf_name (s_type (print_context()) cf.cf_type)) cf.cf_name_pos
+		end
+
 	let bind_type ctx cctx fctx cf r p =
 		let c = cctx.tclass in
-		let rec is_full_type t =
-			match t with
-			| TFun (args,ret) -> is_full_type ret && List.for_all (fun (_,_,t) -> is_full_type t) args
-			| TMono r -> (match r.tm_type with None -> false | Some t -> is_full_type t)
-			| TAbstract _ | TInst _ | TEnum _ | TLazy _ | TDynamic _ | TAnon _ | TType _ -> true
-		in
 		let force_macro display =
 			(* force macro system loading of this class in order to get completion *)
 			schedule ctx.g StageBodies (fun() ->
@@ -688,7 +858,16 @@ module TypeBinding = struct
 			if fctx.is_macro && not ctx.com.is_macro_context then
 				force_macro false
 			else begin
-				cf.cf_type <- TLazy r;
+				(* A field whose type is fully known from its declaration exposes that
+				   type: reading it does not type the body (docs/incremental-compilation.md,
+				   §3.3, [sig]), which is typed later or by [force_field_body]. Inline and
+				   generic fields stay lazy, since reading them needs their body, and so do
+				   fields of the macro context, whose bodies are run on demand. *)
+				let body_needed = fctx.is_inline || fctx.is_generic || ctx.com.is_macro_context in
+				if body_needed || not (is_full_type cf.cf_type) then
+					cf.cf_type <- TLazy r
+				else
+					set_pending_body cf (fun () -> ignore(lazy_type r));
 				cctx.delayed_expr <- (ctx,Some r) :: cctx.delayed_expr;
 			end
 		end else if ctx.com.display.dms_force_macro_typing && fctx.is_macro && not ctx.com.is_macro_context then
@@ -782,7 +961,9 @@ module TypeBinding = struct
 					mk_cast e cf.cf_type e.epos
 			end
 		in
-		let r = make_unforced_lazy t (fun () ->
+		let self = ref None in
+		let inferred = not (is_full_type t) in
+		let r = make_unforced_lazy t (fun () -> PendingBodies.remove pending_bodies cf; while_inferring (Option.get !self) ctx cf ~inferred (fun () ->
 			(* type constant init fields (issue #1956) *)
 			if not ctx.g.return_partial_type || (match fst e with EConst _ -> true | _ -> false) then begin
 				enter_field_typing_pass ctx.g ("bind_var_expression",fst ctx.c.curclass.cl_path @ [snd ctx.c.curclass.cl_path;ctx.f.curfield.cf_name]);
@@ -842,10 +1023,12 @@ module TypeBinding = struct
 				let e = check_cast e in
 				cf.cf_expr <- Some e;
 				cf.cf_type <- t;
+				check_resolved_field_type ctx cf;
 				check_field_display ctx fctx c cf;
 			end;
 			t
-		) "bind_var" in
+		)) "bind_var" in
+		self := Some r;
 		if not fctx.is_static then cctx.force_constructor <- true;
 		bind_type ctx cctx fctx cf r (snd e)
 
@@ -908,14 +1091,23 @@ module TypeBinding = struct
 					in
 					cf.cf_expr <- Some e;
 					cf.cf_type <- t;
+					check_resolved_field_type ctx cf;
 					check_field_display ctx fctx c cf;
 			end;
 		in
-		let maybe_bind () =
-			if not ctx.g.return_partial_type then bind ();
-			t
-		in
-		let r = make_unforced_lazy t maybe_bind "type_fun" in
+		let self = ref None in
+		(* arguments typed by a literal default value and syntactic Void return
+		   types are known from the declaration (see [setup_args_ret]) *)
+		let inferred = not (is_full_type t) in
+		let r = make_unforced_lazy t (fun () ->
+			(* the body is being typed, whatever demanded it *)
+			PendingBodies.remove pending_bodies cf;
+			while_inferring (Option.get !self) ctx cf ~inferred (fun () ->
+				if not ctx.g.return_partial_type then bind ();
+				t
+			)
+		) "type_fun" in
+		self := Some r;
 		bind_type ctx cctx fctx cf r p
 end
 
@@ -1030,7 +1222,7 @@ let check_abstract (ctx,cctx,fctx) a c cf fd t ret p =
 				in
 				args
 			end else
-				match cf.cf_type with
+				match follow_lazy cf.cf_type with
 				| TFun([_;(_,true,t)],_) when is_pos_infos t -> [t]
 				| _ -> []
 			in
@@ -1156,7 +1348,7 @@ let type_opt (ctx,cctx,fctx) p mode t =
 	| _ ->
 		Typeload.load_type_hint ctx p mode t
 
-let setup_args_ret ctx cctx fctx name fd p =
+let setup_args_ret ?(from_cast=false) ctx cctx fctx name fd p =
 	let c = cctx.tclass in
 	let mk = AtomicLazy.from_fun (fun () ->
 		if String.length name < 4 then
@@ -1195,8 +1387,18 @@ let setup_args_ret ctx cctx fctx name fd p =
 	let ret = if fctx.field_kind = CfrConstructor then
 		ctx.t.tvoid
 	else begin
-		let def () =
-			type_opt (ctx,cctx,fctx) p LoadReturn fd.f_type
+		let def () = match fd.f_type,fd.f_expr with
+			| None,Some e when not fctx.is_macro && not (TypeBinding.returns_value e) ->
+				(* syntactic Void (Haxe 6 rule): no `return <expr>` in the body *)
+				ctx.t.tvoid
+			| None,_ when from_cast && not fctx.is_macro && (match cctx.abstract with Some a -> a.a_params = [] | None -> false) ->
+				(* a @:from cast function returns the abstract: known without typing
+				   its body, which the search of the casts of the abstract would
+				   otherwise do for every unification with it (false inference
+				   cycles) *)
+				(match cctx.abstract with Some a -> TAbstract(a,[]) | None -> die "" __LOC__)
+			| _ ->
+				type_opt (ctx,cctx,fctx) p LoadReturn fd.f_type
 		in
 		maybe_use_property_type fd.f_type (fun () -> match AtomicLazy.force mk with MKGetter | MKSetter -> true | _ -> false) def
 	end in
@@ -1207,9 +1409,61 @@ let setup_args_ret ctx cctx fctx name fd p =
 			None
 	in
 	let is_extern = fctx.is_extern || has_class_flag ctx.c.curclass CExtern in
+	(* The arguments of the field this method overrides or implements (Haxe 6
+	   rule): an argument without type hint has the type of the same argument
+	   there, known before the body is typed. Only for a field of the same arity
+	   and without type parameters of its own. *)
+	let inherits = not (fctx.is_static || fctx.is_macro || fctx.field_kind = CfrConstructor || cctx.abstract <> None || fd.f_params <> []) in
+	let nargs = List.length fd.f_args in
+	(* The declared arguments of the field overridden or implemented, from the
+	   super class then the interfaces: read through [declared_args], never by
+	   typing its body (its signature can depend on it). *)
+	let inherited_args = AtomicLazy.from_fun (fun () ->
+		if not inherits then
+			None
+		else begin
+			let parents = (match c.cl_super with Some st -> [st] | None -> []) @ c.cl_implements in
+			let rec loop = function
+				| [] -> None
+				| (cp,tl) :: l ->
+					match (try Some (raw_class_field (fun f -> f.cf_type) cp tl name) with Not_found -> None) with
+					| Some (Some (c2,tl2),_,cf) when cf.cf_params = [] ->
+						begin match find_declared_args c2 cf.cf_name with
+						| Some (n,f) when n = nargs -> Some (fun i -> Option.map (apply_params c2.cl_params tl2) (f i))
+						| _ -> loop l
+						end
+					| _ -> loop l
+			in
+			loop parents
+		end
+	) in
+	let inherited_arg i = match AtomicLazy.force inherited_args with
+		| Some f -> f i
+		| None -> None
+	in
+	(* registers the declared types of the arguments of this method *)
+	if inherits then begin
+		let declared = Array.init nargs (fun i -> AtomicLazy.from_fun (fun () ->
+			let (_,_,_,cto,eo) = List.nth fd.f_args i in
+			match cto,eo with
+			| Some _,_ -> Some (type_opt (ctx,cctx,fctx) p LoadNormal cto)
+			| None,Some e when TypeBinding.literal_type ctx.t e <> None -> TypeBinding.literal_type ctx.t e
+			| None,_ -> inherited_arg i
+		)) in
+		set_declared_args c name nargs (fun i -> AtomicLazy.force declared.(i))
+	end;
 	let type_arg i opt cto p =
-		let def () =
-			type_opt (ctx,cctx,fctx) p LoadNormal cto
+		let def () = match cto,(try let (_,_,_,_,eo) = List.nth fd.f_args i in eo with _ -> None) with
+			| None,Some e when not fctx.is_macro ->
+				(* an argument typed by its literal default value (Haxe 6 rule) *)
+				begin match TypeBinding.literal_type ctx.t e with
+				| Some t -> t
+				| None -> (match inherited_arg i with Some t -> t | None -> type_opt (ctx,cctx,fctx) p LoadNormal cto)
+				end
+			| None,_ ->
+				(match inherited_arg i with Some t -> t | None -> type_opt (ctx,cctx,fctx) p LoadNormal cto)
+			| _ ->
+				type_opt (ctx,cctx,fctx) p LoadNormal cto
 		in
 		if i = 0 then maybe_use_property_type cto (fun () -> match AtomicLazy.force mk with MKSetter -> true | _ -> false) def else def()
 	in
@@ -1294,7 +1548,7 @@ let create_method (ctx,cctx,fctx) c f cf fd p =
 	end;
 
 	ctx.type_params <- params @ ctx.type_params;
-	let args,ret = setup_args_ret ctx cctx fctx (fst f.cff_name) fd p in
+	let args,ret = setup_args_ret ~from_cast:(Meta.has Meta.From f.cff_meta) ctx cctx fctx (fst f.cff_name) fd p in
 	let is_coroutine = Meta.has Meta.Coroutine f.cff_meta in
 	let function_mode = if is_coroutine then FunCoroutine else FunFunction in
 	let targs = args#for_type in
