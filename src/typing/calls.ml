@@ -43,14 +43,16 @@ let make_call ctx e params t ?(force_inline=false) p =
 				(* Delay this to filters because that's when cl_descendants is set. *)
 				ctx.com.callbacks#add_before_save (fun () ->
 					let rec has_override c =
-						PMap.mem f.cf_name c.cl_fields
+						PMap.mem f.cf_name (TAccess.Members.fields c)
 						|| List.exists has_override c.cl_descendants
 					in
 					if List.exists has_override c.cl_descendants then raise_typing_error (Printf.sprintf "Cannot force inline-call to %s because it is overridden" f.cf_name) p
 				)
 		end;
 		let config = Inline.inline_config cl f params t in
-		ignore(follow f.cf_type); (* force evaluation *)
+		force_field_body f; (* force evaluation *)
+		(* the inlined body is read *)
+		(match cl with Some c -> DepRecord.record_field c f "inline" | None -> ());
 		(match cl, ctx.c.curclass.cl_kind, params with
 			| Some c, KAbstractImpl _, { eexpr = TLocal { v_meta = v_meta } } :: _ when c == ctx.c.curclass ->
 				if
@@ -91,7 +93,9 @@ let make_call ctx e params t ?(force_inline=false) p =
 	with Exit ->
 		mk (TCall (e,params)) t p
 
-let mk_array_get_call ctx (cf,tf,r,e1) c ebase p = match cf.cf_expr with
+let mk_array_get_call ctx (cf,tf,r,e1) c ebase p =
+	force_field_body cf;
+	match cf.cf_expr with
 	| None when not (has_class_field_flag cf CfExtern) ->
 		if not (has_class_field_flag cf CfNoExpr) then display_error ctx.com "Recursive array get method" p;
 		mk (TArray(ebase,e1)) r p
@@ -101,6 +105,7 @@ let mk_array_get_call ctx (cf,tf,r,e1) c ebase p = match cf.cf_expr with
 		make_call ctx ef [ebase;e1] r p
 
 let mk_array_set_call ctx (cf,tf,r,e1,evalue) c ebase p =
+	force_field_body cf;
 	match cf.cf_expr with
 		| None when not (has_class_field_flag cf CfExtern) ->
 			if not (has_class_field_flag cf CfNoExpr) then display_error ctx.com "Recursive array set method" p;
@@ -135,7 +140,7 @@ let rec acc_get ctx g =
 			| _ ->
 				die "" __LOC__
 		in
-		ignore(follow cf.cf_type); (* force computing *)
+		force_field_body cf; (* force computing *)
 		begin match cf.cf_kind,cf.cf_expr with
 		| _ when not (ctx.com.display.dms_inline) ->
 			FieldAccess.get_field_expr fa FRead
@@ -152,17 +157,17 @@ let rec acc_get ctx g =
 							| [] -> raise Not_found
 						in
 						loop c.cl_module.m_types
-					with Not_found ->
+					with Not_found -> TypingLock.protect ~site:"extern impl" @@ fun () ->
 						let c2 = mk_class c.cl_module mpath c.cl_pos null_pos in
 						c.cl_module.m_types <- (TClassDecl c2) :: c.cl_module.m_types;
 						c2
 				in
 				let cf = try
-					PMap.find cf.cf_name c2.cl_statics
-				with Not_found ->
+					PMap.find cf.cf_name (TAccess.Members.statics c2)
+				with Not_found -> TypingLock.protect ~site:"extern impl" @@ fun () ->
 					let cf = {cf with cf_kind = Method MethNormal} in
-					c2.cl_statics <- PMap.add cf.cf_name cf c2.cl_statics;
-					c2.cl_ordered_statics <- cf :: c2.cl_ordered_statics;
+					c2.cl_statics <- PMap.add cf.cf_name cf (TAccess.Members.statics c2);
+					c2.cl_ordered_statics <- cf :: (TAccess.Members.ordered_statics c2);
 					cf
 				in
 				let e_t = type_module_type ctx (TClassDecl c2) p in
@@ -424,7 +429,7 @@ let array_access ctx e1 e2 mode p =
 	let has_abstract_array_access = ref false in
 	try
 		(match follow e1.etype with
-		| TAbstract ({a_impl = Some c} as a,pl) when a.a_array <> [] ->
+		| TAbstract ({a_impl = Some c} as a,pl) when (TAccess.Members.abstract a).a_array <> [] ->
 			begin match mode with
 			| MSet _ ->
 				(* resolve later *)
@@ -445,9 +450,10 @@ let array_access ctx e1 e2 mode p =
 		let base_ok = ref true in
 		let rec loop ?(skip_abstract=false) et =
 			match skip_abstract,follow et with
-			| _, TInst ({ cl_array_access = Some t; cl_params = pl },tl) ->
-				apply_params pl tl t
-			| _, TInst ({ cl_super = Some (c,stl); cl_params = pl },tl) ->
+			| _, TInst ({ cl_params = pl } as c,tl) when TAccess.Header.array_access c <> None ->
+				apply_params pl tl (Option.get (TAccess.Header.array_access c))
+			| _, TInst ({ cl_params = pl } as c,tl) when TAccess.Header.super c <> None ->
+				let c,stl = Option.get (TAccess.Header.super c) in
 				apply_params pl tl (loop (TInst (c,stl)))
 			| _, TInst ({ cl_path = [],"ArrayAccess" },[t]) ->
 				t

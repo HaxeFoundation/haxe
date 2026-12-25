@@ -1,0 +1,2 @@
+Main.hx:16: characters 9-17 : Warning : () -> Void
+Main.hx:17: characters 9-17 : Warning : (?tabs : String, ?n : Int, ?f : Float, ?b : Bool, ?neg : Int, ?v : Null<Int>) -> Void

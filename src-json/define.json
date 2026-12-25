@@ -75,18 +75,6 @@
 		"doc": "Activated when compiling with -debug."
 	},
 	{
-		"name": "DisableHxbCache",
-		"define": "disable-hxb-cache",
-		"signatureNeutral": true,
-		"doc": "Use in-memory cache instead of hxb powered cache."
-	},
-	{
-		"name": "DisableHxbOptimizations",
-		"define": "disable-hxb-optimizations",
-		"signatureNeutral": true,
-		"doc": "Disable shortcuts used by hxb cache to speed up display requests."
-	},
-	{
 		"name": "DisableParallelism",
 		"define": "disable-parallelism",
 		"signatureNeutral": true,
@@ -169,6 +157,13 @@
 		"define": "dump-dependencies",
 		"signatureNeutral": true,
 		"doc": "Dump the classes dependencies in a dump subdirectory."
+	},
+	{
+		"name": "DumpFingerprints",
+		"define": "dump-fingerprints",
+		"signatureNeutral": true,
+		"doc": "Write the fingerprints of the typed entities and of the parsed declarations to a file, after typing.",
+		"params": ["file"]
 	},
 	{
 		"name": "DumpIgnoreVarIds",
@@ -310,6 +305,13 @@
 		"name": "Haxe5",
 		"define": "haxe5",
 		"doc": "The current Haxe major version is >= 5.",
+		"default": "1",
+		"reserved": true
+	},
+	{
+		"name": "Haxe6",
+		"define": "haxe6",
+		"doc": "The compiler has the Haxe 6 typing rules (fields typed from their declarations, cycle errors, `Context.buildType`).",
 		"default": "1",
 		"reserved": true
 	},
@@ -607,6 +609,16 @@
 		"reserved": true
 	},
 	{
+		"name": "MacroMetaCheck",
+		"define": "macro-meta-check",
+		"doc": "Warn when a macro reads the metadata of a class that has build macros without having built it with `Context.buildType`: it only sees the declared metadata."
+	},
+	{
+		"name": "MacroStateCheck",
+		"define": "macro-state-check",
+		"doc": "Check the state kept by macros: TypeCache values must not be modified once given, and their compute functions must be functions of the type."
+	},
+	{
 		"name": "MacroTimes",
 		"define": "times.macro",
 		"deprecatedDefine": "macro-times",
@@ -707,6 +719,12 @@
 		"define": "old-error-format",
 		"doc": "Use Haxe 3.x zero-based column error messages instead of new one-based format.",
 		"deprecated": "OldErrorFormat has been removed in Haxe 5"
+	},
+	{
+		"name": "ParallelTyping",
+		"define": "parallel-typing",
+		"doc": "The number of domains typing in parallel: 4 by default (or the number of cores if lower), `-D parallel-typing=0` types on one domain.",
+		"params": ["domains"]
 	},
 	{
 		"name": "PhpPrefix",

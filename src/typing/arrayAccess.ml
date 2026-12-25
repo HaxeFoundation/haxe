@@ -41,9 +41,10 @@ let rec get_array_element ctx t p =
 		AGIndex,pt
 	| TDynamic None ->
 		AGDynamic,t_dynamic
-	| TInst({ cl_array_access = Some pt; cl_params = pl },tl) ->
-		AGIndex,apply_params pl tl pt
-	| TInst({ cl_super = Some (c,stl); cl_params = pl },tl) ->
+	| TInst({ cl_params = pl } as c,tl) when TAccess.Header.array_access c <> None ->
+		AGIndex,apply_params pl tl (Option.get (TAccess.Header.array_access c))
+	| TInst({ cl_params = pl } as c,tl) when TAccess.Header.super c <> None ->
+		let c,stl = Option.get (TAccess.Header.super c) in
 		let get,t = get_array_element ctx (TInst (c,stl)) p in
 		get,apply_params pl tl t
 	| TAbstract(a,tl) when Meta.has Meta.ArrayAccess a.a_meta && not (Meta.has Meta.CoreType a.a_meta) ->
@@ -55,7 +56,7 @@ let rec get_array_element ctx t p =
 
 (* The length of an abstract: its get_length, or the length of its underlying type if @:forward forwards it. *)
 let rec get_abstract_length a c tl =
-	match (try Some (PMap.find "get_length" c.cl_statics) with Not_found -> None) with
+	match (try Some (PMap.find "get_length" (TAccess.Members.statics c)) with Not_found -> None) with
 	| Some cf_length ->
 		(match follow cf_length.cf_type with
 			| TFun(_,tr) ->
@@ -104,8 +105,8 @@ let get_array_access ctx t p =
 		{ aa_type = pt; aa_get = AGIndex; aa_length = ALField }
 	| TDynamic None ->
 		{ aa_type = t_dynamic; aa_get = AGDynamic; aa_length = ALField }
-	| TInst({ cl_array_access = Some pt } as c,pl) when (try match follow (PMap.find "length" c.cl_fields).cf_type with TAbstract ({ a_path = [],"Int" },[]) -> true | _ -> false with Not_found -> false) ->
-		{ aa_type = apply_params c.cl_params pl pt; aa_get = AGIndex; aa_length = ALField }
+	| TInst(c,pl) when TAccess.Header.array_access c <> None && (try match follow (PMap.find "length" (TAccess.Members.fields c)).cf_type with TAbstract ({ a_path = [],"Int" },[]) -> true | _ -> false with Not_found -> false) ->
+		{ aa_type = apply_params c.cl_params pl (Option.get (TAccess.Header.array_access c)); aa_get = AGIndex; aa_length = ALField }
 	| TAbstract({a_impl = Some c} as a,tl) ->
 		let aa_length = get_abstract_length a c tl in
 		(try
@@ -121,7 +122,7 @@ let get_array_access ctx t p =
 				{ aa_type = t; aa_get = AGIndex; aa_length }
 			end else begin
 				(* otherwise, as the typer does when the abstract has no @:arrayAccess function *)
-				if a.a_array <> [] then raise Not_found;
+				if (TAccess.Members.abstract a).a_array <> [] then raise Not_found;
 				let aa_get,aa_type = get_array_element ctx t p in
 				{ aa_type; aa_get; aa_length }
 			end

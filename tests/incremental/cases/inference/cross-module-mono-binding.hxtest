@@ -1,5 +1,5 @@
 # The type of an empty array field is inferred from a use in another module.
-# Haxe 6 makes this an error (plan phase 1). With the current server, the type
+# Haxe 6 makes this an error. With the current server, the type
 # bound by a previous compilation stays on the cached Dep module.
 @known-failure a monomorph bound by a previous compilation stays bound on the cached module
 === initial

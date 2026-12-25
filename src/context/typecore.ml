@@ -21,7 +21,7 @@ open Globals
 open Ast
 open Common
 open Type
-open TyperPass
+open ProgramStage
 open Error
 open Resolution
 open FieldCallCandidate
@@ -55,8 +55,11 @@ type typer_module = {
 	curmod : module_def;
 	import_resolution : resolution_list;
 	mutable own_resolution : resolution_list option;
-	mutable enum_with_type : module_type option;
 	mutable module_using : (tclass * pos) list;
+	(* `using` statements to resolve, newest first (see ImportHandling.init_using) *)
+	mutable pending_usings : (unit -> (tclass * pos) list) list;
+	(* the domains resolving them, in parallel typing *)
+	mutable usings_resolvers : Domain.id list;
 	mutable import_statements : import list;
 	mutable is_display_file : bool;
 }
@@ -86,11 +89,6 @@ type macro_result =
 	| MError
 	| MMacroInMacro
 
-type typer_pass_tasks = {
-	mutable tasks : (unit -> unit) list;
-	mutable tasks_late : (unit -> unit) list;
-}
-
 type function_mode =
 	| FunFunction
 	| FunCoroutine
@@ -101,12 +99,33 @@ type call_arg_context = {
 	mutable cac_body_capture : Message.t list ref;
 }
 
+(* A stage of [program]: its units, the last added first, then its late units
+   (those that must run once the others are done), the first added first. *)
+type program_stage = {
+	ps_units : (unit -> unit) Queue.t;
+	ps_late : (unit -> unit) Queue.t;
+	(* the units that can run in parallel, with their module: the units of a
+	   module run in order on one domain *)
+	ps_parallel : (module_def * (unit -> unit)) Queue.t;
+}
+
+(* The stages of [program], in [ProgramStage] order. *)
+type program_queues = {
+	pq_stages : program_stage array;
+	(* stages before this one have no unit left *)
+	mutable pq_min : int;
+}
+
 type typer_globals = {
-	mutable delayed : typer_pass_tasks Array.t;
-	mutable delayed_min_index : int;
+	(* the stages of [program] *)
+	program : program_queues;
 	(* HAXE_TYPER_SHUFFLE=<seed> *)
 	typer_shuffle : Random.State.t option;
-	mutable debug_delayed : (typer_pass * ((unit -> unit) * (string * string list) * typer) list) list;
+	(* runs tasks on several domains, with -D parallel-typing *)
+	mutable run_parallel : (stage -> (unit -> unit) array -> unit) option;
+	(* the macro context: it runs parallel batches of its own while it loads a
+	   macro, from a unit of the main context (see [run_parallel_units]) *)
+	mutable nested_parallel : bool;
 	retain_meta : bool;
 	mutable core_api : typer option;
 	mutable macros : ((unit -> unit) * typer) option;
@@ -117,10 +136,8 @@ type typer_globals = {
 	mutable type_hints : (module_def_display * pos * t) list;
 	mutable load_only_cached_modules : bool;
 	mutable return_partial_type : bool;
-	mutable build_count : int;
 	mutable t_dynamic_def : Type.t;
 	mutable delayed_display : DisplayTypes.display_exception_kind option;
-	mutable call_arg_context : call_arg_context option;
 	root_typer : typer;
 	(* api *)
 	mutable continuation_api : ContTypes.continuation_api option;
@@ -167,7 +184,7 @@ and typer = {
 	c : typer_class;
 	f : typer_field;
 	e : typer_expr;
-	pass : typer_pass;
+	stage : stage;
 	mutable type_params : type_params;
 	mutable allow_inline : bool;
 	mutable allow_transform : bool;
@@ -175,18 +192,19 @@ and typer = {
 	memory_marker : float array;
 }
 
-let pass_name = function
-	| PBuildModule -> "build-module"
-	| PBuildClass -> "build-class"
-	| PConnectField -> "connect-field"
-	| PTypeField -> "type-field"
-	| PCheckConstraint -> "check-constraint"
-	| PForce -> "force"
-	| PFinal -> "final"
+let stage_name = function
+	| StageModules -> "modules"
+	| StageTypes -> "types"
+	| StageMembers -> "members"
+	| StageSigs -> "sigs"
+	| StageBodies -> "bodies"
+	| StageConstraints -> "constraints"
+	| StageChecks -> "checks"
+	| StageFinal -> "final"
 
 module TyperManager = struct
-	let create ctx m c f e pass params =
-		if pass < ctx.pass then die (Printf.sprintf "Bad context clone from %s(%s) to %s(%s)" (s_type_path ctx.m.curmod.m_path) (pass_name ctx.pass) (s_type_path m.curmod.m_path) (pass_name pass)) __LOC__;
+	let create ctx m c f e stage params =
+		if stage < ctx.stage then die (Printf.sprintf "Bad context clone from %s(%s) to %s(%s)" (s_type_path ctx.m.curmod.m_path) (stage_name ctx.stage) (s_type_path m.curmod.m_path) (stage_name stage)) __LOC__;
 		let new_ctx = {
 			com = ctx.com;
 			g = ctx.g;
@@ -195,7 +213,7 @@ module TyperManager = struct
 			c = c;
 			f = f;
 			e = e;
-			pass = pass;
+			stage = stage;
 			allow_inline = ctx.allow_inline;
 			allow_transform = ctx.allow_transform;
 			type_params = params;
@@ -243,7 +261,7 @@ module TyperManager = struct
 		}
 
 	let clone_for_module ctx m =
-		let ctx = create ctx m ctx.c ctx.f ctx.e PBuildModule [] in
+		let ctx = create ctx m ctx.c ctx.f ctx.e StageModules [] in
 		ctx.allow_transform <- true;
 		ctx.allow_inline <- true;
 		ctx
@@ -251,27 +269,31 @@ module TyperManager = struct
 	let clone_for_class ctx c =
 		let c = create_ctx_c c in
 		let params = match c.curclass.cl_kind with KAbstractImpl a -> a.a_params | _ -> c.curclass.cl_params in
-		create ctx ctx.m c ctx.f ctx.e PBuildClass params
+		create ctx ctx.m c ctx.f ctx.e StageTypes params
 
 	let clone_for_enum ctx en =
 		let c = create_ctx_c null_class in
-		create ctx ctx.m c ctx.f ctx.e PBuildClass en.e_params
+		create ctx ctx.m c ctx.f ctx.e StageTypes en.e_params
 
 	let clone_for_typedef ctx td =
 		let c = create_ctx_c null_class in
-		create ctx ctx.m c ctx.f ctx.e PBuildClass td.t_params
+		create ctx ctx.m c ctx.f ctx.e StageTypes td.t_params
 
 	let clone_for_abstract ctx a =
 		let c = create_ctx_c null_class in
-		create ctx ctx.m c ctx.f ctx.e PBuildClass a.a_params
+		create ctx ctx.m c ctx.f ctx.e StageTypes a.a_params
 
 	let clone_for_field ctx cf params =
 		let f = create_ctx_f cf in
-		create ctx ctx.m ctx.c f ctx.e PBuildClass params
+		(* a field has its own expression context: the monomorphs created for its
+		   arguments and return type are its own, also when fields are typed on
+		   several domains *)
+		let e = { ctx.e with monomorphs = [] } in
+		create ctx ctx.m ctx.c f e StageTypes params
 
 	let clone_for_enum_field ctx params =
 		let f = create_ctx_f null_field in
-		create ctx ctx.m ctx.c f ctx.e PBuildClass params
+		create ctx ctx.m ctx.c f ctx.e StageTypes params
 
 	let clone_for_expr ctx curfun in_function =
 		let e = create_ctx_e curfun in_function in
@@ -287,15 +309,15 @@ module TyperManager = struct
 			   earlier there. *)
 			()
 		end;
-		create ctx ctx.m ctx.c ctx.f e PTypeField ctx.type_params
+		create ctx ctx.m ctx.c ctx.f e StageBodies ctx.type_params
 
 	let clone_for_type_params ctx params =
-		create ctx ctx.m ctx.c ctx.f ctx.e ctx.pass params
+		create ctx ctx.m ctx.c ctx.f ctx.e ctx.stage params
 
 	let clone_for_type_parameter_expression ctx =
 		let f = create_ctx_f ctx.f.curfield in
 		let e = create_ctx_e ctx.e.curfun FunNotFunction in
-		create ctx ctx.m ctx.c f e PTypeField ctx.type_params
+		create ctx ctx.m ctx.c f e StageBodies ctx.type_params
 
 	let is_coroutine_context ctx =
 		ctx.e.function_mode = FunCoroutine
@@ -412,25 +434,37 @@ let make_static_field_access c cf t p =
 	let ethis = Texpr.Builder.make_static_this c p in
 	mk (TField (ethis,(FStatic (c,cf)))) t p
 
+(* The enum whose constructors are being resolved without qualification (the
+   expected type of an expression), for the dynamic extent of its typing in the
+   current domain: the fields of a module can be typed by several domains. *)
+let enum_with_types : (typer_module,module_type) DomainLocal.Scoped.t = DomainLocal.Scoped.create ()
+
+let enum_with_type ctx = DomainLocal.Scoped.find enum_with_types ctx.m
+
+(* The call arguments being typed, for the dynamic extent of their typing in the
+   current domain. *)
+let call_arg_contexts : (typer_globals,call_arg_context) DomainLocal.Scoped.t = DomainLocal.Scoped.create ()
+
+let call_arg_context ctx = DomainLocal.Scoped.find call_arg_contexts ctx.g
+
 let enter_call_args ctx ~in_overload =
 	let old_in_call_args = ctx.f.in_call_args in
-	let old_context = ctx.g.call_arg_context in
 	ctx.f.in_call_args <- true;
-	ctx.g.call_arg_context <- Some { cac_in_overload = in_overload; cac_body_capture = ref [] };
+	let restore = DomainLocal.Scoped.push call_arg_contexts ctx.g { cac_in_overload = in_overload; cac_body_capture = ref [] } in
 	(fun () ->
 		ctx.f.in_call_args <- old_in_call_args;
-		ctx.g.call_arg_context <- old_context;
+		restore ()
 	)
 
-let in_overload_call_args ctx = match ctx.g.call_arg_context with
+let in_overload_call_args ctx = match call_arg_context ctx with
 	| Some cac -> cac.cac_in_overload
 	| None -> false
 
-let reset_call_arg_body_capture ctx = match ctx.g.call_arg_context with
+let reset_call_arg_body_capture ctx = match call_arg_context ctx with
 	| Some cac -> let buf = ref [] in cac.cac_body_capture <- buf; buf
 	| None -> ref []
 
-let call_arg_body_capture ctx = match ctx.g.call_arg_context with
+let call_arg_body_capture ctx = match call_arg_context ctx with
 	| Some cac -> Some cac.cac_body_capture
 	| None -> None
 
@@ -506,79 +540,280 @@ let is_gen_local v = match v.v_kind with
 	| _ ->
 		false
 
-let delay g (p : typer_pass) f =
-	let p = Obj.magic p in
-	let tasks = g.delayed.(p) in
-	tasks.tasks <- f :: tasks.tasks;
-	if p < g.delayed_min_index then
-		g.delayed_min_index <- p
+let make_program_stage () = {
+	ps_units = Queue.create ();
+	ps_late = Queue.create ();
+	ps_parallel = Queue.create ();
+}
 
-let delay_late g (p : typer_pass) f =
-	let p = Obj.magic p in
-	let tasks = g.delayed.(p) in
-	tasks.tasks_late <- f :: tasks.tasks_late;
-	if p < g.delayed_min_index then
-		g.delayed_min_index <- p
+let make_program_queues () = {
+	pq_stages = Array.init ProgramStage.stage_count (fun _ -> make_program_stage ());
+	pq_min = 0;
+}
 
-let delay_if_mono g p t f = match follow t with
-	| TMono _ ->
-		delay g p f
+(* The types of the arguments of the methods as declared, by
+   class and name: the number of arguments, and for argument [i] its type hint,
+   the type of its literal default value or the declared type of the same
+   argument of the method it overrides or implements, if any. Known without
+   typing the body of the method: an override or implementation reads them for
+   its arguments without type hint (see [TypeloadFields.setup_args_ret]).
+   The classes are weak keys: they are released with their compilation. *)
+module ClassTbl = Ephemeron.K1.Make(struct
+	type t = tclass
+	let equal = (==)
+	let hash c = Hashtbl.hash c.cl_path
+end)
+let declared_args : (string, int * (int -> t option)) Hashtbl.t ClassTbl.t = ClassTbl.create 0
+let declared_args_mutex = Mutex.create ()
+
+let set_declared_args c name n f =
+	Mutex.protect declared_args_mutex (fun () ->
+		let h = match ClassTbl.find_opt declared_args c with
+			| Some h -> h
+			| None -> let h = Hashtbl.create 0 in ClassTbl.replace declared_args c h; h
+		in
+		Hashtbl.replace h name (n,f))
+
+let find_declared_args c name =
+	Mutex.protect declared_args_mutex (fun () ->
+		match ClassTbl.find_opt declared_args c with
+		| Some h -> Hashtbl.find_opt h name
+		| None -> None)
+
+(* [program] types the program by stages: the structure of modules and types
+   ([StageModules], [StageTypes], [StageMembers]), the bodies of fields
+   ([StageBodies]), the type parameter constraint checks ([StageConstraints]),
+   then the per-type checks and the forcing of lazy types ([StageChecks]). Each
+   stage runs its units in the order they were added. A unit can add units to
+   any stage, including earlier ones, which then run first: [run_stages]
+   always runs the earliest stage with units left. *)
+
+(* The queues of the stages are changed under this mutex while bodies are typed
+   in parallel, without the typing lock: units are added often. *)
+let program_mutex = Mutex.create ()
+
+let with_queues f = if !TypingLock.active then Mutex.protect program_mutex f else f ()
+
+(* The queues of the task of a parallel batch that the current domain runs: the
+   units added by a task are its own, they run as they would after it on one
+   domain (see [run_parallel_units]). *)
+let task_queues : (program_queues * program_queues) option DomainLocal.t = DomainLocal.make (fun () -> None)
+
+(* The queues units are added to and taken from: those of the current task for
+   the [program] of the batch (not for the one of the macro context). *)
+let current_queues g = match DomainLocal.get task_queues with
+	| Some (p,q) when p == g.program -> Some q
+	| _ -> None
+
+let with_program g f = match current_queues g with
+	| Some q -> f q
+	| None -> with_queues (fun () -> f g.program)
+
+let push_unit q i push =
+	push q.pq_stages.(i);
+	if i < q.pq_min then
+		q.pq_min <- i
+
+(* Adds a unit to stage [p]. *)
+let schedule g (p : stage) f = with_program g @@ fun q ->
+	let f = DepRecord.capture f in
+	push_unit q (Obj.magic p) (fun s -> Queue.push f s.ps_units)
+
+(* Adds a late unit to stage [p]: it runs once the stage has no other unit
+   left. *)
+let schedule_late g (p : stage) f = with_program g @@ fun q ->
+	let f = DepRecord.capture f in
+	push_unit q (Obj.magic p) (fun s -> Queue.push f s.ps_late)
+
+(* HAXE_TYPER_SHUFFLE=<seed>: the units of a stage run in a random order, to
+   check that typing does not depend on it *)
+let pop_unit g q = match g.typer_shuffle with
+	| Some st when Queue.length q > 1 ->
+		let l = List.of_seq (Queue.to_seq q) in
+		let n = Random.State.int st (List.length l) in
+		Queue.clear q;
+		List.iteri (fun i f -> if i <> n then Queue.push f q) l;
+		List.nth l n
 	| _ ->
-		f()
+		Queue.pop q
 
-let rec flush_pass g (p : typer_pass) where =
-	let rec loop i =
-		if i > (Obj.magic p) then
-			()
-		else begin
-			let tasks = g.delayed.(i) in
-			begin match tasks.tasks with
-			| _ :: _ :: _ as l when g.typer_shuffle <> None ->
-				let n = Random.State.int (Option.get g.typer_shuffle) (List.length l) in
-				let f = List.nth l n in
-				tasks.tasks <- List.filteri (fun i _ -> i <> n) l;
-				f();
-				flush_pass g p where
-			| [] when g.typer_shuffle <> None && tasks.tasks_late <> [] ->
-				(* the late tasks run one at a time, oldest first, so that the normal
-				   tasks they delay still run before the next one *)
-				begin match List.rev tasks.tasks_late with
-				| f :: l ->
-					tasks.tasks_late <- List.rev l;
-					f();
-					flush_pass g p where
-				| [] ->
-					assert false
-				end
-			| f :: l ->
-				tasks.tasks <- l;
-				f();
-				flush_pass g p where
-			| [] ->
-				begin match tasks.tasks_late with
-				| _ :: _ ->
-					tasks.tasks <- List.rev tasks.tasks_late;
-					tasks.tasks_late <- [];
-					flush_pass g p where
-				| [] ->
-					(* Done with this pass (for now), update min index to next one *)
-					let i = i + 1 in
-					g.delayed_min_index <- i;
-					loop i
-				end
-			end
+(* How many units the current domain is running: parallel units only start
+   from a domain that runs none, never in the middle of the typing of a unit. *)
+let unit_depth = DomainLocal.make (fun () -> 0)
+
+let in_unit f =
+	DomainLocal.set unit_depth (DomainLocal.get unit_depth + 1);
+	Std.finally (fun () -> DomainLocal.set unit_depth (DomainLocal.get unit_depth - 1)) f ()
+
+(* The same for the units of the macro context (its own count). *)
+let macro_unit_depth = DomainLocal.make (fun () -> 0)
+
+(* Whether the main context typed in parallel when the current batch of the
+   macro context started: its domain then runs a task of the pool. *)
+let macro_batch_in_pool = ref false
+
+let in_unit_of g f =
+	if g.nested_parallel then begin
+		DomainLocal.set macro_unit_depth (DomainLocal.get macro_unit_depth + 1);
+		Std.finally (fun () -> DomainLocal.set macro_unit_depth (DomainLocal.get macro_unit_depth - 1)) (fun () -> in_unit f) ()
+	end else
+		in_unit f
+
+(* Groups the parallel units [units] by module, in the order of their first unit. *)
+let group_by_module units =
+	let groups = Hashtbl.create 0 in
+	let order = ref [] in
+	List.iter (fun (m,f) ->
+		match Hashtbl.find_opt groups m.m_id with
+		| Some l -> l := f :: !l
+		| None -> let l = ref [f] in Hashtbl.add groups m.m_id l; order := l :: !order
+	) units;
+	List.rev_map (fun l -> List.rev !l) !order
+
+(* Moves the units left in the queues of a task to [q], after those already there. *)
+let transfer_queues tq q =
+	Array.iteri (fun i ts ->
+		let s = q.pq_stages.(i) in
+		if not (Queue.is_empty ts.ps_units && Queue.is_empty ts.ps_late && Queue.is_empty ts.ps_parallel) then begin
+			Queue.transfer ts.ps_units s.ps_units;
+			Queue.transfer ts.ps_late s.ps_late;
+			Queue.transfer ts.ps_parallel s.ps_parallel;
+			if i < q.pq_min then q.pq_min <- i
 		end
-	in
-	loop g.delayed_min_index
+	) tq.pq_stages
 
-let make_pass ctx f = f
+(* Runs the stages of [program] up to [p], until none of them has a unit left. *)
+let rec run_stages_upto g (p : stage) =
+	let last = Obj.magic p in
+	let rec loop () =
+		let next = with_program g (fun q ->
+			let rec find i =
+				if i > last then
+					`Done
+				else begin
+					let s = q.pq_stages.(i) in
+					if not (Queue.is_empty s.ps_units) then
+						`Run (pop_unit g s.ps_units)
+					else if not (Queue.is_empty s.ps_parallel) then
+						`Parallel (i,s)
+					else if not (Queue.is_empty s.ps_late) then
+						(* one at a time: the units it adds run before the next one *)
+						`Run (Queue.pop s.ps_late)
+					else begin
+						(* Done with this stage (for now) *)
+						q.pq_min <- i + 1;
+						find (i + 1)
+					end
+				end
+			in
+			find q.pq_min
+		) in
+		match next with
+		| `Run f ->
+			in_unit_of g f;
+			loop ()
+		| `Parallel (i,s) ->
+			run_parallel_units g (Obj.magic i) s;
+			loop ()
+		| `Done ->
+			()
+	in
+	(* units can run from a domain typing bodies in parallel; those of the
+	   macro context (which does not type in parallel) are run with the claim
+	   of the macros, which its typing is done with *)
+	match g.run_parallel with
+	| None -> loop ()
+	(* the macro context outside of the tasks of its batches: with the claim *)
+	| Some _ when g.nested_parallel && current_queues g = None -> loop ()
+	| Some _ -> TypingLock.protect ~site:"stages" loop
+
+(* Runs the parallel units of a stage: the units of each module in order, the
+   modules on several domains when bodies are typed in parallel and no domain
+   is doing so already. A module is a task: the units it adds to earlier stages
+   run after each of its units, those it adds to other stages are added to
+   [program] once all the tasks are done, in the order of the tasks, as on one
+   domain. *)
+and run_parallel_units g stage s =
+	let units = with_program g (fun _ ->
+		let units = List.of_seq (Queue.to_seq s.ps_parallel) in
+		Queue.clear s.ps_parallel;
+		units
+	) in
+	let groups = Array.of_list (group_by_module units) in
+	let can_start =
+		if g.nested_parallel then
+			(* a batch of the macro context starts from the domain loading a
+			   macro, outside of its units and of the tasks of its batches *)
+			current_queues g = None && DomainLocal.get macro_unit_depth = 0
+		else
+			not !TypingLock.active && DomainLocal.get unit_depth = 0
+	in
+	match g.run_parallel with
+	| Some run when can_start && Array.length groups > 1 ->
+		let queues = Array.map (fun _ -> make_program_queues ()) groups in
+		let before = Obj.magic stage - 1 in
+		let task i () =
+			let q = queues.(i) in
+			DomainLocal.set task_queues (Some (g.program,q));
+			Std.finally (fun () -> DomainLocal.set task_queues None) (fun () ->
+				in_unit_of g (fun () -> List.iter (fun f ->
+					f ();
+					if before >= 0 then run_stages_upto g (Obj.magic before)
+				) groups.(i))
+			) ()
+		in
+		(* a batch of the macro context can run while the main context types in parallel *)
+		let was_active = !TypingLock.active in
+		if g.nested_parallel then macro_batch_in_pool := was_active;
+		TypingLock.active := true;
+		Std.finally (fun () ->
+			TypingLock.active := was_active;
+			Array.iter (fun tq -> transfer_queues tq g.program) queues
+		) (run stage) (Array.mapi (fun i _ -> task i) groups)
+	| _ ->
+		Array.iter (fun fl -> in_unit_of g (fun () -> List.iter (fun f -> f ()) fl)) groups
+
+let run_stages g p _where = run_stages_upto g p
+
+(* Adds the typing of the bodies of the fields of a class of module [m] whose type
+   is declared to [program]: they can be typed in parallel with those of other
+   modules. *)
+let add_parallel_unit g stage m f =
+	match g.run_parallel with
+	| None ->
+		schedule g stage f
+	| Some _ ->
+		with_program g (fun q -> push_unit q (Obj.magic stage) (fun s -> Queue.push (m,f) s.ps_parallel))
+
+let add_program_body_unit g m f = add_parallel_unit g StageBodies m f
+
+(* Adds the typing of the fields of a class whose type is inferred from their
+   body to [program]: all of them are typed before any field body whose type
+   is declared, which then cannot change the type of another field. *)
+let add_program_sig_unit g m f =
+	add_parallel_unit g StageSigs m f
+
+(* Adds the typing of the bodies of a class, or another field typing unit, to
+   [program]. *)
+let add_program_unit g f =
+	schedule g StageBodies f
+
+(* Adds a type parameter constraint check to [program]. *)
+let add_program_constraint g f =
+	schedule g StageConstraints f
+
+(* Adds a check to [program]. *)
+let add_program_check g f =
+	schedule g StageChecks f
 
 let enter_field_typing_pass g info =
-	flush_pass g PConnectField info
+	(* nothing to do when the structure stages have no unit left (read without the lock) *)
+	if (match current_queues g with Some q -> q | None -> g.program).pq_min <= Obj.magic StageMembers then
+		run_stages g StageMembers info
 
 let make_lazy ctx t_proc f where =
 	let r = make_unforced_lazy t_proc f where in
-	delay ctx PForce (fun () -> ignore(lazy_type r));
+	add_program_check ctx (fun () -> ignore(lazy_type r));
 	r
 
 let is_forced_inline c cf =
@@ -656,11 +891,11 @@ let can_access ctx c cf ?(check_prop=false) ?(is_setter=false) stat =
 	let cur_paths = ref [fst module_path @ [snd module_path], false] in
 	let rec loop c is_current_path =
 		cur_paths := (make_path c ctx.f.curfield, is_current_path) :: !cur_paths;
-		begin match c.cl_super with
+		begin match (TAccess.Header.super c) with
 			| Some (csup,_) -> loop csup false
 			| None -> ()
 		end;
-		List.iter (fun (c,_) -> loop c false) c.cl_implements;
+		List.iter (fun (c,_) -> loop c false) (TAccess.Header.implements c);
 	in
 	loop ctx.c.curclass true;
 	let is_constr = cf.cf_name = "new" in
@@ -671,17 +906,17 @@ let can_access ctx c cf ?(check_prop=false) ?(is_setter=false) stat =
 				(* if our common ancestor declare/override the field, then we can access it *)
 				let allowed f = extends ctx.c.curclass c || (List.exists (has Meta.Allow c f) !cur_paths) in
 				if is_constr then (
-					match c.cl_constructor with
+					match (TAccess.Members.constructor c) with
 					| Some cf ->
 						if allowed cf then true
-						else if cf.cf_expr = None then false (* maybe it's an inherited auto-generated constructor *)
+						else if has_class_field_flag cf CfInheritedConstructor then false (* the access of the inherited one applies *)
 						else raise Not_found
 					| _ -> false
 				) else
-					try allowed (PMap.find cf.cf_name (if stat then c.cl_statics else c.cl_fields))
+					try allowed (PMap.find cf.cf_name (if stat then (TAccess.Members.statics c) else (TAccess.Members.fields c)))
 					with Not_found -> false
 			)
-			|| (match c.cl_super with
+			|| (match (TAccess.Header.super c) with
 			| Some (csup,_) -> loop csup
 			| None -> false)
 		with Not_found -> false
@@ -714,18 +949,35 @@ let prepare_using_field cf = match follow cf.cf_type with
 		{cf with cf_overloads = loop [] cf.cf_overloads; cf_type = TFun(args,ret)}
 	| _ -> cf
 
+(* The documentation merged into core classes by [merge_core_doc] is removed by [restore_core_docs],
+   so that the classes kept by the server between requests keep their own. *)
+let core_doc_restores = ref []
+
+let restore_core_docs () =
+	List.iter (fun f -> f ()) !core_doc_restores;
+	core_doc_restores := []
+
 let merge_core_doc ctx mt =
 	(match mt with
 	| TClassDecl c | TAbstractDecl { a_impl = Some c } when Meta.has Meta.CoreApi c.cl_meta ->
 		let c_core = ctx.g.do_load_core_class ctx c in
-		if c.cl_doc = None then c.cl_doc <- c_core.cl_doc;
-		let maybe_merge cf_map cf =
-			if cf.cf_doc = None then try cf.cf_doc <- (PMap.find cf.cf_name cf_map).cf_doc with Not_found -> ()
+		if c.cl_doc = None && c_core.cl_doc <> None then begin
+			c.cl_doc <- c_core.cl_doc;
+			core_doc_restores := (fun () -> c.cl_doc <- None) :: !core_doc_restores
+		end;
+		let merge cf cf2 =
+			if cf.cf_doc = None && cf2.cf_doc <> None then begin
+				cf.cf_doc <- cf2.cf_doc;
+				core_doc_restores := (fun () -> cf.cf_doc <- None) :: !core_doc_restores
+			end
 		in
-		List.iter (maybe_merge c_core.cl_fields) c.cl_ordered_fields;
-		List.iter (maybe_merge c_core.cl_statics) c.cl_ordered_statics;
-		begin match c.cl_constructor,c_core.cl_constructor with
-			| Some ({cf_doc = None} as cf),Some cf2 -> cf.cf_doc <- cf2.cf_doc
+		let maybe_merge cf_map cf =
+			try merge cf (PMap.find cf.cf_name cf_map) with Not_found -> ()
+		in
+		List.iter (maybe_merge (TAccess.Members.fields c_core)) (TAccess.Members.ordered_fields c);
+		List.iter (maybe_merge (TAccess.Members.statics c_core)) (TAccess.Members.ordered_statics c);
+		begin match (TAccess.Members.constructor c),(TAccess.Members.constructor c_core) with
+			| Some cf,Some cf2 -> merge cf cf2
 			| _ -> ()
 		end
 	| _ -> ())
@@ -797,15 +1049,15 @@ let is_empty_or_pos_infos args =
 	| _ -> false
 
 let get_next_stored_typed_expr_id =
-	let uid = ref 0 in
-	(fun() -> incr uid; !uid)
+	let uid = Atomic.make 0 in
+	(fun() -> Atomic.fetch_and_add uid 1 + 1)
 
 let make_stored_id_expr id p =
 	(EConst (Int (string_of_int id, None))), p
 
 let store_typed_expr com te p =
 	let id = get_next_stored_typed_expr_id() in
-	com.part_scope.stored_typed_exprs#add id te;
+	TypingLock.protect_leaf (fun () -> com.part_scope.stored_typed_exprs#add id te);
 	let eid = make_stored_id_expr id p in
 	id,((EMeta ((Meta.StoredTypedExpr,[],null_pos), eid)),p)
 
@@ -814,7 +1066,7 @@ let push_this ctx e = match e.eexpr with
 	(EConst (tconst_to_const ct),e.epos),fun () -> ()
 | _ ->
 	let id,er = store_typed_expr ctx.com e e.epos in
-	er,fun () -> ctx.com.part_scope.stored_typed_exprs#remove id
+	er,fun () -> TypingLock.protect_leaf (fun () -> ctx.com.part_scope.stored_typed_exprs#remove id)
 
 let create_deprecation_context ctx = {
 	(DeprecationCheck.create_context ctx.com) with
@@ -825,171 +1077,11 @@ let create_deprecation_context ctx = {
 
 let get_overloads (com : Common.context) c i =
 	try
-		com.overload_cache#find (c.cl_path,i)
+		TypingLock.protect_leaf (fun () -> com.overload_cache#find (c.cl_path,i))
 	with Not_found ->
 		let l = Overloads.collect_overloads (fun t -> t) c i in
-		com.overload_cache#add (c.cl_path,i) l;
+		TypingLock.protect_leaf (fun () -> com.overload_cache#add (c.cl_path,i) l);
 		l
 
-(* -------------- debug functions to activate when debugging typer passes ------------------------------- *)
-
-(*
-let delay_tabs = ref ""
-
-let context_ident com =
-	if Common.defined com Common.Define.CoreApi then
-		" core "
-	else if Common.defined com Common.Define.Macro then
-		"macro "
-	else
-		"  out "
-
-let debug_paths = [
-	(* ["Main"] *)
-]
-
-let debug com (path : string list) str =
-	if Common.raw_defined com "cdebug" then begin
-		let emit () =
-			let s = (context_ident com ^ string_of_int (String.length !delay_tabs) ^ " " ^ !delay_tabs ^ str) in
-			if com.sctx.is_server then
-				DynArray.add com.part_scope.pass_debug_messages s
-			else
-				print_endline s
-		in
-		match debug_paths,path with
-		| [],_
-		| _,[] ->
-			emit()
-		| l ->
-			if List.exists (Ast.match_path false path) debug_paths then emit();
-	end
-
-let ctx_pos ctx =
-	let inf = fst ctx.m.curmod.m_path @ [snd ctx.m.curmod.m_path]in
-	let inf = (match snd ctx.c.curclass.cl_path with "" -> inf | n when n = snd ctx.m.curmod.m_path -> inf | n -> inf @ [n]) in
-	let inf = (match ctx.f.curfield.cf_name with "" -> inf | n -> inf @ [n]) in
-	inf
-
-let pass_infos ctx p =
-	let path = ctx_pos ctx in
-	let inf = pass_name p ^ " ("  ^ String.concat "." path ^ ")" in
-	let inf = if ctx.pass > p then inf ^ " ??CURPASS=" ^ pass_name ctx.pass else inf in
-	inf,path
-
-let delay ctx p f =
-	let inf = pass_infos ctx p in
-	let rec loop = function
-		| [] -> [p,[f,inf,ctx]]
-		| (p2,l) :: rest ->
-			if p2 = p then
-				(p, (f,inf,ctx) :: l) :: rest
-			else if p2 < p then
-				(p2,l) :: loop rest
-			else
-				(p,[f,inf,ctx]) :: (p2,l) :: rest
-	in
-	ctx.g.debug_delayed <- loop ctx.g.debug_delayed;
-	debug ctx.com (snd inf) ("add " ^ (fst inf))
-
-let delay_late ctx p f =
-	let inf = pass_infos ctx p in
-	let rec loop = function
-		| [] -> [p,[f,inf,ctx]]
-		| (p2,l) :: rest ->
-			if p2 <= p then
-				(p2,l) :: loop rest
-			else
-				(p,[f,inf,ctx]) :: (p2,l) :: rest
-	in
-	ctx.g.debug_delayed <- loop ctx.g.debug_delayed;
-	debug ctx.com (snd inf) ("add late " ^ (fst inf))
-
-let pending_passes ctx =
-	let rec loop acc = function
-		| (p,l) :: pl when p < ctx.pass -> loop (acc @ l) pl
-		| _ -> acc
-	in
-	match loop [] ctx.g.debug_delayed with
-	| [] -> ""
-	| l -> " ??PENDING[" ^ String.concat ";" (List.map (fun (_,(i,_),_) -> i) l) ^ "]"
-
-let display_error com ?(depth=0) msg p =
-	debug com [] ("ERROR " ^ msg);
-	display_error com ~depth msg p
-
-let display_error_ext com err =
-	debug com [] ("ERROR " ^ (error_msg err.err_message));
-	display_error_ext com err
-
-let make_pass ?inf ctx f =
-	let inf,path = (match inf with None -> pass_infos ctx ctx.pass | Some inf -> inf) in
-	(fun v ->
-		debug ctx.com path ("run " ^ inf ^ pending_passes ctx);
-		let old = !delay_tabs in
-		delay_tabs := !delay_tabs ^ "\t";
-		let t = (try
-			f v
-		with
-			| Fatal_error _ as exc ->
-				delay_tabs := old;
-				raise exc
-			| exc when not (Common.raw_defined ctx.com "stack") ->
-				debug ctx.com path ("FATAL " ^ Printexc.to_string exc);
-				delay_tabs := old;
-				raise exc
-		) in
-		delay_tabs := old;
-		t
-	)
-
-let rec flush_pass ctx p where =
-	let rec loop() =
-		match ctx.g.debug_delayed with
-		| (p2,l) :: rest when p2 <= p ->
-			(match l with
-			| [] ->
-				ctx.g.debug_delayed <- rest
-			| (f,inf,ctx2) :: l ->
-				ctx.g.debug_delayed <- (p2,l) :: rest;
-				match p2 with
-				| PTypeField | PBuildClass -> f()
-				| _ -> (make_pass ~inf ctx f)());
-			loop()
-		| _ ->
-			()
-	in
-	match ctx.g.debug_delayed with
-	| (p2,_) :: _ when p2 <= p ->
-		let old = !delay_tabs in
-		debug ctx.com (snd where) ("flush " ^ pass_name p ^ "(" ^ (fst where) ^ ")");
-		delay_tabs := !delay_tabs ^ "\t";
-		loop();
-		delay_tabs := old;
-		debug ctx.com (snd where) "flush-done";
-	| _ ->
-		()
-
-let make_where ctx where =
-	let inf = ctx_pos ctx in
-	where ^ " (" ^ String.concat "." inf ^ ")",inf
-
-let make_lazy ctx t f (where:string) =
-	let r = ref (lazy_available t_dynamic) in
-	r := lazy_wait (make_pass ~inf:(make_where ctx where) ctx (fun() ->
-		try
-			r := lazy_processing t;
-			let t = f () in
-			r := lazy_available t;
-			t
-		with
-			| Error e ->
-				raise (Fatal_error e)
-	));
-	delay ctx PForce (fun () -> ignore(lazy_type r));
-	r
-
-*)
-(* --------------------------------------------------- *)
 
 

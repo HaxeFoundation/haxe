@@ -1,0 +1,52 @@
+# An inline call that typing could not resolve (the body of the method was being
+# typed) is inlined by the filters: from the typed body, not from the one the
+# filters made of it in a previous compilation, where a value of the type of the
+# class was replaced by the one of the type of the caller, which HL compares.
+@targets hl js interp
+@args -D analyzer-optimize
+
+=== initial
+@expect-output 1 0
+--- Main.hx
+class Main {
+	static function main() {
+		trace(User.f(new Obj.Ship()) + " " + User.g());
+	}
+}
+--- User.hx
+class User {
+	public static function f(s:Obj.Ship) return s.late();
+	public static function g() return 0;
+}
+--- Obj.hx
+class Obj {
+	public static var me:Persona;
+	static var zero = 0;
+	public function new() {}
+	public var sys(get, never):Int;
+	inline function when(f:() -> Void) if (me == null) f();
+	inline function get_sys():Int {
+		var r = 0;
+		when(() -> if (r == 0 && this == me) r = 2);
+		if (r != 0)
+			return r;
+		return depth(zero);
+	}
+	inline function depth(n:Int):Int {
+		return n == 0 ? 1 : late();
+	}
+	public inline function late():Int {
+		return sys;
+	}
+}
+class Persona extends Obj {}
+class Ship extends Obj {}
+
+=== the caller is typed again, not the class
+@expect-output 1 5
+@expect-retyped User
+--- User.hx
+class User {
+	public static function f(s:Obj.Ship) return s.late();
+	public static function g() return 5;
+}

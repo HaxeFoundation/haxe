@@ -12,7 +12,7 @@ class Main2 {
 			name: 'moduleField',
 			params: [],
 			meta: [],
-			kind: TDField(FVar(null, macro null), [AInline, AFinal]),
+			kind: TDField(FVar(macro : Dynamic, macro null), [AInline, AFinal]),
 			fields: []
 		}]);
 

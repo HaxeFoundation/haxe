@@ -1,0 +1,22 @@
+# An extern that declares both its native name and its real path is generated
+# with its native name, by the first compilation and by the next ones.
+@targets js
+
+=== initial
+@expect-output 1
+--- Main.hx
+class Main {
+	static function main() trace(pack.Numbers.min(1, 2));
+}
+--- pack/Numbers.hx
+package pack;
+@:realPath("pack.Numbers") @:native("Math") extern class Numbers {
+	static function min(a:Int, b:Int):Int;
+}
+
+=== the caller is typed again
+@expect-output 3
+--- Main.hx
+class Main {
+	static function main() trace(pack.Numbers.min(3, 4));
+}

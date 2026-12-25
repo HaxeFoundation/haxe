@@ -29,6 +29,7 @@ type 'value compiler_api = {
 	get_type : string -> Type.t option;
 	get_module : string -> Type.t list;
 	include_module : string -> unit;
+	preparse_modules : string list -> unit;
 	after_init_macros : (unit -> unit) -> unit;
 	after_typing : (module_type list -> unit) -> unit;
 	on_generate : (Type.t list -> unit) -> bool -> unit;
@@ -50,6 +51,19 @@ type 'value compiler_api = {
 	get_local_using : unit -> tclass list;
 	get_local_vars : unit -> (string, Type.tvar) PMap.t;
 	get_build_fields : unit -> 'value;
+	(* whether a build macro of the local type runs *)
+	is_building : unit -> bool;
+	(* A macro reading a class whose
+	   build is not finished (a cycle error unless it is the class being built),
+	   whether the expansion sees a class's complete metadata, a macro reading
+	   the typed body of a field, and reading the declared metadata of a class
+	   that has build macros (-D macro-meta-check) *)
+	partially_built_class_read : tclass -> unit;
+	class_built_by_expansion : tclass -> bool;
+	(* the class being built by the expansion *)
+	is_local_class : tclass -> bool;
+	field_body_read : tclass_field -> unit;
+	declared_meta_read : tclass -> unit;
 	define_type : 'value -> string option -> unit;
 	define_module : string -> 'value list -> ((string * Globals.pos) list * Ast.import_mode) list -> Ast.type_path list -> unit;
 	module_dependency : string -> string -> unit;
@@ -87,6 +101,7 @@ let null_api () = {
 	get_type = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	get_module = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	include_module = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
+	preparse_modules = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	after_init_macros = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	after_typing = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	on_generate = (fun _ _ -> die "Macro API accessed after compilation cleanup" __LOC__);
@@ -108,6 +123,12 @@ let null_api () = {
 	get_local_using = (fun () -> die "Macro API accessed after compilation cleanup" __LOC__);
 	get_local_vars = (fun () -> die "Macro API accessed after compilation cleanup" __LOC__);
 	get_build_fields = (fun () -> die "Macro API accessed after compilation cleanup" __LOC__);
+	is_building = (fun () -> die "Macro API accessed after compilation cleanup" __LOC__);
+	partially_built_class_read = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
+	class_built_by_expansion = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
+	is_local_class = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
+	field_body_read = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
+	declared_meta_read = (fun _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	define_type = (fun _ _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	define_module = (fun _ _ _ _ -> die "Macro API accessed after compilation cleanup" __LOC__);
 	module_dependency = (fun _ _ -> die "Macro API accessed after compilation cleanup" __LOC__);
@@ -253,8 +274,65 @@ let haxe_float f p =
 	else
 		(Ast.EConst (Ast.Float (Numeric.float_repres f, None)), p)
 
+(* The module whose typing runs the current macro. *)
+let current_macro_module : (unit -> module_def) ref = ref (fun () -> null_module)
+
+(* A macro changing the metadata of a type of another module than the one it runs for: the type
+   must be typed again when that module is, since typing it again drops the change.
+   The computation running the macro depends on the module of the type for the same reason. *)
+let meta_written m () =
+	let cur = !current_macro_module () in
+	if cur != m && m.m_extra.m_kind = MCode then begin
+		if cur.m_extra.m_kind = MCode then add_dependency m cur MDepFromMacroMeta;
+		if !DepRecord.enabled then DepRecord.record (s_type_path m.m_path) "generic"
+	end
+
 (* ------------------------------------------------------------------------------------------------------------- *)
 (* Our macro api functor *)
+
+(* The functions of the API of the running macro expansion used by the
+   encoders (see compiler_api); [with_current_api] installs them. *)
+let current_partially_built_class_read : (tclass -> unit) DomainLocal.t = DomainLocal.make (fun () -> (fun _ -> ()))
+let current_class_built_by_expansion : (tclass -> bool) DomainLocal.t = DomainLocal.make (fun () -> (fun _ -> true))
+let current_is_local_class : (tclass -> bool) DomainLocal.t = DomainLocal.make (fun () -> (fun _ -> false))
+let current_field_body_read : (tclass_field -> unit) DomainLocal.t = DomainLocal.make (fun () -> (fun _ -> ()))
+let current_declared_meta_read : (tclass -> unit) DomainLocal.t = DomainLocal.make (fun () -> (fun _ -> ()))
+
+let with_current_api api f =
+	let old = ((DomainLocal.get current_partially_built_class_read),(DomainLocal.get current_class_built_by_expansion),(DomainLocal.get current_field_body_read),(DomainLocal.get current_declared_meta_read)) in
+	DomainLocal.set current_partially_built_class_read (api.partially_built_class_read);
+	DomainLocal.set current_class_built_by_expansion (api.class_built_by_expansion);
+	let old_local = DomainLocal.get current_is_local_class in
+	DomainLocal.set current_is_local_class api.is_local_class;
+	DomainLocal.set current_field_body_read (api.field_body_read);
+	DomainLocal.set current_declared_meta_read (api.declared_meta_read);
+	Std.finally (fun () ->
+		let (a,b,c,d) = old in
+		DomainLocal.set current_partially_built_class_read (a);
+		DomainLocal.set current_class_built_by_expansion (b);
+		DomainLocal.set current_is_local_class old_local;
+		DomainLocal.set current_field_body_read (c);
+		DomainLocal.set current_declared_meta_read (d)
+	) f ()
+
+(* Typing is done: the onAfterTyping callbacks run (whole-program reads,
+   such as [TypeCache.all], are allowed). *)
+let typing_done = ref false
+
+let is_typing_done com = !typing_done || com.Common.stage >= Common.CTypingDone
+
+(* -D macro-state-check: the values of the type caches given in this
+   compilation are unchanged once typing is done *)
+let check_type_caches : (Common.context -> unit) ref = ref (fun _ -> ())
+
+(* The values given by the builds of the modules kept by the server ([haxe.macro.TypeCache]): saved
+   after each request, and given back when a compilation failed (it replaced the value of the types it
+   typed again, whose previous version is kept). *)
+let save_type_caches : (unit -> unit) ref = ref (fun () -> ())
+let restore_type_caches : (unit -> unit) ref = ref (fun () -> ())
+
+(* The classes whose build the running macro expansion forced. *)
+let expansion_built : tclass list DomainLocal.t = DomainLocal.make (fun () -> [])
 
 module MacroApiImpl(InterpImpl:InterpApi) = struct
 
@@ -1084,36 +1162,49 @@ let vopt f v = match v with
 	| None -> vnull
 	| Some v -> f v
 
-let encode_meta m set =
+(* [local]: whether the metadata belongs to what the running expansion builds
+   (changing it then touches nothing the macros share) *)
+let encode_meta ?(on_read=(fun () -> ())) ?(on_write=(fun () -> ())) ?(local=(fun () -> false)) m set =
 	let meta = ref m in
 	encode_obj [
 		"get", vfun0 (fun() ->
+			on_read ();
 			encode_meta_content (!meta)
 		);
 		"add", vfun3 (fun k vl p ->
+			on_write ();
+			if not (local ()) then (!EvalValue.on_shared_state (fun () -> "metadata"));
 			let el = List.map decode_expr (decode_array vl) in
 			meta := (Meta.from_string (decode_string k), el, decode_pos p) :: !meta;
 			set (!meta);
 			vnull
 		);
 		"extract", vfun1 (fun k ->
+			on_read ();
 			let k = Meta.from_string (decode_string k) in
 			encode_and_map_array encode_meta_entry (List.filter (fun (m,_,_) -> m = k) (!meta))
 		);
 		"remove", vfun1 (fun k ->
+			on_write ();
+			if not (local ()) then (!EvalValue.on_shared_state (fun () -> "metadata"));
 			let k = Meta.from_string (decode_string k) in
 			meta := List.filter (fun (m,_,_) -> m <> k) (!meta);
 			set (!meta);
 			vnull
 		);
 		"has", vfun1 (fun k ->
+			on_read ();
 			let k = Meta.from_string (decode_string k) in
 			vbool (List.exists (fun (m,_,_) -> m = k) (!meta));
 		);
 	]
 
-let rec encode_mtype t fields =
+let rec encode_mtype ?meta t fields =
 	let i = t_infos t in
+	let meta = match meta with
+		| Some meta -> meta
+		| None -> encode_meta ~on_write:(meta_written i.mt_module) i.mt_meta (fun m -> i.mt_meta <- m)
+	in
 	encode_obj ([
 		"__t", 	encode_tdecl t;
 		"pack", encode_array (List.map encode_string (fst i.mt_path));
@@ -1121,7 +1212,7 @@ let rec encode_mtype t fields =
 		"pos", encode_pos i.mt_pos;
 		"module", encode_string (s_type_path i.mt_module.m_path);
 		"isPrivate", vbool i.mt_private;
-		"meta", encode_meta i.mt_meta (fun m -> i.mt_meta <- m);
+		"meta", meta;
 		"doc", null encode_string (get_own_doc_opt i.mt_doc);
 		"params", encode_type_params i.mt_params;
 	] @ fields)
@@ -1136,24 +1227,43 @@ and encode_type_params tl =
 	) tl)
 
 and encode_tenum e =
+	if !DepRecord.enabled then DepRecord.record_type e.e_path "members";
 	encode_mtype (TEnumDecl e) [
 		"isExtern", vbool (has_enum_flag e EnExtern);
-		"exclude", vfun0 (fun() -> add_enum_flag e EnExcluded; vnull);
+		"exclude", vfun0 (fun() -> !EvalValue.on_shared_state (fun () -> "exclude"); add_enum_flag e EnExcluded; vnull);
 		"constructs", encode_string_map encode_efield e.e_constrs;
 		"names", encode_array (List.map encode_string e.e_names);
 	]
 
 and encode_tabstract a =
+	(* casts, operators, array access and resolve come from the fields of the
+	   implementation class: reading them builds it *)
+	let members f = encode_lazy (AtomicLazy.from_fun (fun () ->
+		begin match a.a_impl with
+		| Some c ->
+			TAccess.Header.demand c;
+			begin match (TAccess.build c) with
+			| Built -> ()
+			| _ -> (DomainLocal.get current_partially_built_class_read) c
+			end;
+			if !DepRecord.enabled then DepRecord.record_type c.cl_path "members"
+		| None ->
+			()
+		end;
+		if !DepRecord.enabled then DepRecord.record_type a.a_path "members";
+		f ()
+	)) in
+	if !DepRecord.enabled then DepRecord.record_type a.a_path "header";
 	encode_mtype (TAbstractDecl a) [
 		"type", encode_type a.a_this;
 		"impl", (match a.a_impl with None -> vnull | Some c -> encode_clref c);
-		"binops", encode_array (List.map (fun (op,cf) -> encode_obj [ "op",encode_binop op; "field",encode_cfield cf]) a.a_ops);
-		"unops", encode_array (List.map (fun (op,postfix,cf) -> encode_obj [ "op",encode_unop op; "postFix",vbool (match postfix with Postfix -> true | Prefix -> false); "field",encode_cfield cf]) a.a_unops);
-		"from", encode_array ((List.map (fun t -> encode_obj [ "t",encode_type t; "field",vnull]) a.a_from) @ (List.map (fun (t,cf) -> encode_obj [ "t",encode_type t; "field",encode_cfield cf]) a.a_from_field));
-		"to", encode_array ((List.map (fun t -> encode_obj [ "t",encode_type t; "field",vnull]) a.a_to) @ (List.map (fun (t,cf) -> encode_obj [ "t",encode_type t; "field",encode_cfield cf]) a.a_to_field));
-		"array", encode_array (List.map encode_cfield a.a_array);
-		"resolve", (match a.a_read with None -> vnull | Some cf -> encode_cfref cf);
-		"resolveWrite", (match a.a_write with None -> vnull | Some cf -> encode_cfref cf);
+		"binops", members (fun () -> encode_array (List.map (fun (op,cf) -> encode_obj [ "op",encode_binop op; "field",encode_cfield cf]) a.a_ops));
+		"unops", members (fun () -> encode_array (List.map (fun (op,postfix,cf) -> encode_obj [ "op",encode_unop op; "postFix",vbool (match postfix with Postfix -> true | Prefix -> false); "field",encode_cfield cf]) a.a_unops));
+		"from", members (fun () -> encode_array ((List.map (fun t -> encode_obj [ "t",encode_type t; "field",vnull]) a.a_from) @ (List.map (fun (t,cf) -> encode_obj [ "t",encode_type t; "field",encode_cfield cf]) a.a_from_field)));
+		"to", members (fun () -> encode_array ((List.map (fun t -> encode_obj [ "t",encode_type t; "field",vnull]) a.a_to) @ (List.map (fun (t,cf) -> encode_obj [ "t",encode_type t; "field",encode_cfield cf]) a.a_to_field)));
+		"array", members (fun () -> encode_array (List.map encode_cfield a.a_array));
+		"resolve", members (fun () -> match a.a_read with None -> vnull | Some cf -> encode_cfref cf);
+		"resolveWrite", members (fun () -> match a.a_write with None -> vnull | Some cf -> encode_cfref cf);
 	]
 
 and encode_efield f =
@@ -1171,12 +1281,22 @@ and encode_efield f =
 and encode_cfield f =
 	encode_obj [
 		"name", encode_string f.cf_name;
-		"type", encode_lazy_type f.cf_type;
+		(* reading the type demands the field's signature; a type being inferred keeps
+		   its lazy encoding, unless another domain infers it: the macro waits for it, as
+		   on one domain it would not run meanwhile *)
+		"type", encode_lazy (AtomicLazy.from_fun (fun () -> match f.cf_type with
+			| TLazy r when (match !r with
+				| LWait _ -> true
+				| LProcessing _ -> !TypingLock.active && Mutex.protect Claims.mutex (fun () -> match lazy_owner r with Some d -> d <> Domain.self () | None -> false)
+				| LAvailable _ -> false) -> encode_lazy_type (protect_typing (fun () -> lazy_type r))
+			| t -> encode_lazy_type t
+		));
 		"isPublic", vbool (has_class_field_flag f CfPublic);
 		"params", encode_type_params f.cf_params;
 		"meta", encode_meta f.cf_meta (fun m -> f.cf_meta <- m);
 		"expr", vfun0 (fun() ->
-			ignore (follow f.cf_type);
+			(DomainLocal.get current_field_body_read) f;
+			force_field_body f;
 			(match f.cf_expr with None -> vnull | Some e -> encode_texpr e)
 		);
 		"kind", encode_field_kind f.cf_kind;
@@ -1233,11 +1353,42 @@ and encode_class_kind k =
 	encode_enum IClassKind tag pl
 
 and encode_tclass c =
-	protect_typing (fun () -> ignore(c.cl_build()));
-	encode_mtype (TClassDecl c) [
+	(* the header (super class, interfaces, declared metadata) never builds the
+	   class; its members do *)
+	protect_typing (fun () -> TAccess.Header.demand c);
+	if !DepRecord.enabled then DepRecord.record_type c.cl_path "header";
+	(* what the macro reads of the class after building it: all its fields,
+	   the constructor... (its members) *)
+	let build () =
+		begin match protect_typing (fun () -> TAccess.build c) with
+		| Built -> ()
+		| _ -> (DomainLocal.get current_partially_built_class_read) c
+		end;
+		if !DepRecord.enabled then DepRecord.record_type c.cl_path "members"
+	in
+	let on_write = meta_written c.cl_module in
+	(* the signatures of the fields given to the macro *)
+	let fields l = if !DepRecord.enabled then List.iter (fun cf -> DepRecord.record_field c cf "sig") l; l in
+	let meta = match c.cl_header_meta with
+		| Some declared when not ((DomainLocal.get current_class_built_by_expansion) c) ->
+			(* additions and removals go to the class's metadata as well *)
+			let view = ref declared in
+			encode_meta ~on_read:(fun () -> (DomainLocal.get current_declared_meta_read) c) ~on_write ~local:(fun () -> (DomainLocal.get current_is_local_class) c) declared (fun m ->
+				let added = List.filter (fun e -> not (List.memq e !view)) m in
+				let removed = List.filter (fun e -> not (List.memq e m)) !view in
+				let update l = added @ List.filter (fun e -> not (List.memq e removed)) l in
+				c.cl_meta <- update c.cl_meta;
+				c.cl_header_meta <- Option.map update c.cl_header_meta;
+				view := m
+			)
+		| _ ->
+			encode_meta ~on_write ~local:(fun () -> (DomainLocal.get current_is_local_class) c) c.cl_meta (fun m -> c.cl_meta <- m)
+	in
+	let members f = encode_lazy (AtomicLazy.from_fun (fun () -> build (); f ())) in
+	encode_mtype ~meta (TClassDecl c) [
 		"kind", encode_class_kind c.cl_kind;
 		"isExtern", vbool (has_class_flag c CExtern);
-		"exclude", vfun0 (fun() -> add_class_flag c CExcluded; c.cl_init <- None; vnull);
+		"exclude", vfun0 (fun() -> !EvalValue.on_shared_state (fun () -> "exclude"); add_class_flag c CExcluded; c.cl_init <- None; vnull);
 		"isInterface", vbool (has_class_flag c CInterface);
 		"isFinal", vbool (has_class_flag c CFinal);
 		"isAbstract", vbool (has_class_flag c CAbstract);
@@ -1246,14 +1397,15 @@ and encode_tclass c =
 			| Some (c,pl) -> encode_obj ["t",encode_clref c;"params",encode_tparams pl]
 		);
 		"interfaces", encode_array (List.map (fun (c,pl) -> encode_obj ["t",encode_clref c;"params",encode_tparams pl]) c.cl_implements);
-		"fields", encode_ref c.cl_ordered_fields (encode_and_map_array encode_cfield) (fun() -> "class fields");
-		"statics", encode_ref c.cl_ordered_statics (encode_and_map_array encode_cfield) (fun() -> "class fields");
-		"constructor", (match c.cl_constructor with None -> vnull | Some cf -> encode_cfref cf);
-		"init", (match TClass.get_cl_init c with None -> vnull | Some e -> encode_texpr e);
-		"overrides", (encode_array (List.map encode_cfref (List.filter (fun cf -> has_class_field_flag cf CfOverride) c.cl_ordered_fields)))
+		"fields", encode_ref () (fun () -> build (); encode_and_map_array encode_cfield (fields c.cl_ordered_fields)) (fun() -> "class fields");
+		"statics", encode_ref () (fun () -> build (); encode_and_map_array encode_cfield (fields c.cl_ordered_statics)) (fun() -> "class fields");
+		"constructor", members (fun () -> match c.cl_constructor with None -> vnull | Some cf -> ignore (fields [cf]); encode_cfref cf);
+		"init", members (fun () -> match TClass.get_cl_init c with None -> vnull | Some e -> encode_texpr e);
+		"overrides", members (fun () -> encode_array (List.map encode_cfref (List.filter (fun cf -> has_class_field_flag cf CfOverride) c.cl_ordered_fields)))
 	]
 
 and encode_ttype t =
+	if !DepRecord.enabled then DepRecord.record_type t.t_path "header";
 	encode_mtype (TTypeDecl t) [
 		"isExtern", vbool false;
 		"exclude", vfun0 (fun() -> vnull);
@@ -1856,6 +2008,59 @@ let rec make_const e =
 
 **)
 
+(* haxe.macro.TypeCache: by
+   cache identity and type path, the value given by the build of the type
+   (with the module of the type then: a later version of the module, typed
+   again, must give it again), and the values computed in this compilation
+   with the dependencies of their computation *)
+type type_cache_entry = {
+	tc_module : module_def;
+	tc_type : module_type;
+	tc_value : value;
+	tc_step : int;
+	(* -D macro-state-check: the signature of the value when it was given, until checked *)
+	mutable tc_sig : string option;
+}
+let type_caches : (string,(string,type_cache_entry) Hashtbl.t) Hashtbl.t = Hashtbl.create 0
+let type_caches_computed : (string * string,int * value * DepRecord.dep list) Hashtbl.t = Hashtbl.create 0
+let type_caches_mutex = Mutex.create ()
+
+let () =
+	let saved = Hashtbl.create 0 in
+	let copy src dst =
+		Mutex.protect type_caches_mutex (fun () ->
+			Hashtbl.reset dst;
+			Hashtbl.iter (fun id h -> Hashtbl.replace dst id (Hashtbl.copy h)) src
+		)
+	in
+	save_type_caches := (fun () -> copy type_caches saved);
+	restore_type_caches := (fun () -> copy saved type_caches)
+
+let state_check com = Common.defined com Define.MacroStateCheck
+
+let () = check_type_caches := (fun com ->
+	let step = com.part_scope.compilation_step in
+	let modified = Mutex.protect type_caches_mutex (fun () ->
+		Hashtbl.fold (fun id h acc ->
+			Hashtbl.fold (fun path e acc -> match e.tc_sig with
+				| Some s when e.tc_step = step ->
+					e.tc_sig <- None;
+					if value_signature e.tc_value <> s then (id,path,e) :: acc else acc
+				| _ -> acc
+			) h acc
+		) type_caches []
+	) in
+	List.iter (fun (id,path,e) ->
+		com.warning WMacroStateCheck [] (Printf.sprintf "The value of %s for %s was modified after the build of the type gave it: TypeCache values are shared, copy a value before changing it" id path) (t_infos e.tc_type).mt_pos
+	) (List.sort (fun (id1,p1,_) (id2,p2,_) -> compare (id1,p1) (id2,p2)) modified)
+)
+
+let type_cache id =
+	try Hashtbl.find type_caches id with Not_found ->
+		let h = Hashtbl.create 0 in
+		Hashtbl.add type_caches id h;
+		h
+
 let macro_api ccom get_api =
 	let decode_type v =
 		try decode_type v
@@ -1977,6 +2182,10 @@ let macro_api ccom get_api =
 			(get_api()).include_module (decode_string s);
 			vnull
 		);
+		"preparse_modules", vfun1 (fun a ->
+			(get_api()).preparse_modules (List.map decode_string (decode_array a));
+			vnull
+		);
 		"on_after_init_macros", vfun1 (fun f ->
 			let f = prepare_callback f 1 in
 			(get_api()).after_init_macros (fun tctx -> ignore(f []));
@@ -1998,6 +2207,9 @@ let macro_api ccom get_api =
 			vnull
 		);
 		"on_type_not_found", vfun1 (fun f ->
+			(* a type generated on demand is the same in every compilation: only the
+			   initialization macros, which run first, can register the generator *)
+			if (get_api()).init_macros_done () then (get_api()).exc_string "Context.onTypeNotFound can only be called from an initialization macro";
 			let f = prepare_callback f 1 in
 			(get_api()).on_type_not_found (fun path -> f [encode_string path]);
 			vnull
@@ -2251,6 +2463,106 @@ let macro_api ccom get_api =
 			let t = decode_type v in
 			encode_type (protect_typing (fun () -> if decode_opt_bool once then follow_once t else follow t))
 		);
+		"type_cache_id", vfun0 (fun () ->
+			match DomainLocal.get DepRecord.current_static with
+			| Some s -> encode_string s
+			| None -> vnull
+		);
+		"type_cache_set", vfun2 (fun id v ->
+			let api = get_api() in
+			if not (api.is_building ()) then api.exc_string "TypeCache.setCurrent can only be called by a build macro";
+			let mt = match api.get_local_type () with
+				| Some t -> (try module_type_of_type t with Exit -> api.exc_string "TypeCache.setCurrent: no type is being built")
+				| None -> api.exc_string "TypeCache.setCurrent: no type is being built"
+			in
+			let infos = t_infos mt in
+			let path = s_type_path infos.mt_path in
+			let step = (ccom()).part_scope.compilation_step in
+			Mutex.protect type_caches_mutex (fun () ->
+				let h = type_cache (decode_string id) in
+				begin match Hashtbl.find_opt h path with
+				| Some e when e.tc_module == infos.mt_module && e.tc_step = step -> api.exc_string ("TypeCache.setCurrent called twice for " ^ path)
+				| _ -> ()
+				end;
+				let tc_sig = if state_check (ccom()) then Some (value_signature v) else None in
+				Hashtbl.replace h path { tc_module = infos.mt_module; tc_type = mt; tc_value = v; tc_step = step; tc_sig }
+			);
+			vnull
+		);
+		"type_cache_get", vfun2 (fun id t ->
+			let api = get_api() in
+			let mt = try module_type_of_type (decode_type t) with Exit -> api.exc_string "TypeCache: not a type with a path" in
+			(* the value is given by the build of the type *)
+			begin match mt with
+			| TClassDecl c | TAbstractDecl {a_impl = Some c} ->
+				TAccess.Header.demand c;
+				begin match TAccess.build c with
+				| Built -> ()
+				| _ -> (DomainLocal.get current_partially_built_class_read) c
+				end
+			| _ -> ()
+			end;
+			let infos = t_infos mt in
+			let path = s_type_path infos.mt_path in
+			(* until the computation of the value is a node of its own, its
+			   readers depend on the module of the type *)
+			DepRecord.record_type infos.mt_path "members";
+			DepRecord.record (s_type_path infos.mt_module.m_path) "generic";
+			let id = decode_string id in
+			let step = (ccom()).part_scope.compilation_step in
+			Mutex.protect type_caches_mutex (fun () ->
+				match Hashtbl.find_opt (type_cache id) path with
+				| Some e when e.tc_module == infos.mt_module -> Some e.tc_value
+				| _ ->
+					match Hashtbl.find_opt type_caches_computed (id,path) with
+					| Some (step',v,deps) when step' = step -> DepRecord.replay deps; Some v
+					| _ -> None
+			) |> (function Some v -> encode_obj ["value",v] | None -> vnull)
+		);
+		"type_cache_compute", vfun3 (fun id t f ->
+			let mt = try module_type_of_type (decode_type t) with Exit -> (get_api()).exc_string "TypeCache: not a type with a path" in
+			let path = s_type_path (t_infos mt).mt_path in
+			let f = prepare_callback f 1 in
+			let v,deps = DepRecord.collect (fun () -> f [t]) in
+			(* a compute function is pure: computing again gives the same value *)
+			if state_check (ccom()) && value_signature (f [t]) <> value_signature v then
+				(get_api()).warning WMacroStateCheck (Printf.sprintf "The compute function of %s gives a different value for %s when called again: it must be a function of the type" (decode_string id) path) (get_api()).pos;
+			let step = (ccom()).part_scope.compilation_step in
+			Mutex.protect type_caches_mutex (fun () -> Hashtbl.replace type_caches_computed (decode_string id,path) (step,v,deps));
+			v
+		);
+		"type_cache_all", vfun1 (fun id ->
+			let com = (get_api()).get_com () in
+			if not (is_typing_done com) then (get_api()).exc_string "TypeCache.all can only be called once typing is done (onAfterTyping, onGenerate)";
+			let l = Mutex.protect type_caches_mutex (fun () -> Hashtbl.fold (fun path e acc -> (path,e) :: acc) (type_cache (decode_string id)) []) in
+			(* the types of this compilation *)
+			let l = List.filter (fun (_,e) -> match com.module_lut#find_opt e.tc_module.m_path with Some m -> m == e.tc_module | None -> false) l in
+			let l = List.sort (fun (p1,_) (p2,_) -> compare p1 p2) l in
+			encode_array (List.map (fun (_,e) -> encode_obj ["type",encode_type (type_of_module_type e.tc_type);"value",e.tc_value]) l)
+		);
+		"build_type", vfun1 (fun v ->
+			let rec loop t = match t with
+				| TInst(c,_) ->
+					TAccess.Header.demand c;
+					begin match (TAccess.build c) with
+					| Built -> ()
+					| _ -> (DomainLocal.get current_partially_built_class_read) c
+					end;
+					DomainLocal.set expansion_built (c :: (DomainLocal.get expansion_built))
+				| TAbstract({a_impl = Some c},_) ->
+					loop (TInst(c,[]))
+				| TType(td,tl) ->
+					loop (apply_typedef td tl)
+				| TMono {tm_type = Some t} ->
+					loop t
+				| TLazy f ->
+					loop (lazy_type f)
+				| _ ->
+					()
+			in
+			protect_typing (fun () -> loop (decode_type v));
+			vnull
+		);
 		"get_build_fields", vfun0 (fun() ->
 			(get_api()).get_build_fields()
 		);
@@ -2294,6 +2606,16 @@ let macro_api ccom get_api =
 			in
 			let lib = create_native_lib file false kind in
 			NativeLibraryHandler.add_native_lib com lib ();
+			vnull
+		);
+		"set_volatile", vfun1 (fun check ->
+			let m = (get_api()).current_module() in
+			if not (List.mem VolatileMacro m.m_extra.m_check_policy) then m.m_extra.m_check_policy <- VolatileMacro :: m.m_extra.m_check_policy;
+			let check = if check = vnull then None else begin
+				let f = prepare_callback check 0 in
+				Some (fun () -> decode_bool (f []))
+			end in
+			Common.add_volatile_check m check;
 			vnull
 		);
 		"register_module_dependency", vfun2 (fun m file ->
@@ -2360,6 +2682,8 @@ let macro_api ccom get_api =
 			match (ccom()).main.main_expr with None -> vnull | Some e -> encode_texpr e
 		);
 		"get_module_types", vfun0 (fun() ->
+			(* the types loaded so far depend on the order of typing *)
+			if not (is_typing_done (ccom())) then (get_api()).exc_string "Context.getAllModuleTypes can only be called once typing is done (onAfterTyping, onGenerate)";
 			encode_array (List.map encode_module_type (ccom()).types)
 		);
 		"type_to_module_type", vfun1 (fun(t) ->
@@ -2455,7 +2779,7 @@ let macro_api ccom get_api =
 			encode_obj [
 				"filesParsed", vint !(stats.s_files_parsed);
 				"modulesTyped", vint !(stats.s_modules_typed);
-				"modulesRestoredFromHxb", vint !(stats.s_modules_restored);
+				"modulesRestoredFromHxb", vint 0;
 				"classesBuilt", vint !(stats.s_classes_built);
 				"methodsTyped", vint !(stats.s_methods_typed);
 				"macrosCalled", vint !(stats.s_macros_called);

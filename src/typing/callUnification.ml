@@ -236,7 +236,7 @@ let ensure_coro_availability com =
 	(* In cases where we never actually built a coro state machine, the SuspensionResult structure might
 	   not have been initialized yet. This would normally be handled via the pass flushing in `load_module`,
 	   but because all coro data is loaded from a `build-module` pass, this doesn't trigger in time. *)
-	ignore ((AtomicLazy.force com.basic.tcoro.suspension_result_class).cl_build())
+	ignore ((TAccess.build_header (AtomicLazy.force com.basic.tcoro.suspension_result_class)))
 
 (* Wrap a coroutine call expression from a non-coroutine context with a `.resolveTo(cont)` call.
    This ensures that if the coroutine completes synchronously, its result or error is propagated
@@ -247,7 +247,7 @@ let wrap_with_resolve_to com ecall econt p =
 	let b = new CoroElsewhere.texpr_builder basic p in
 	let suspension_result_class = AtomicLazy.force basic.tcoro.suspension_result_class in
 	let t_param = match follow ecall.etype with TInst(_, [t]) -> t | _ -> die "Expected SuspensionResult with one type parameter for coroutine call result" __LOC__ in
-	let resolve_to_cf = PMap.find "resolveTo" suspension_result_class.cl_fields in
+	let resolve_to_cf = PMap.find "resolveTo" (TAccess.Members.fields suspension_result_class) in
 	let resolve_to_type = apply_params suspension_result_class.cl_params [t_param] resolve_to_cf.cf_type in
 	let make_resolve_call ecall econt =
 		let efield = b#instance_field ecall suspension_result_class [t_param] resolve_to_cf resolve_to_type in
@@ -566,7 +566,7 @@ object(self)
 			(match follow ethis.etype with
 			| TInst (c,_) ->
 				let rec loop c =
-					if PMap.mem cf.cf_name c.cl_fields then
+					if PMap.mem cf.cf_name (TAccess.Members.fields c) then
 						let eparam,f = push_this ctx ethis in
 						ethis_f := f;
 						let e = match ctx.g.do_macro ctx MExpr c.cl_path cf.cf_name (eparam :: el) p with
@@ -576,7 +576,7 @@ object(self)
 						in
 						e
 					else
-						match c.cl_super with
+						match (TAccess.Header.super c) with
 						| None -> die "" __LOC__
 						| Some (csup,_) -> loop csup
 				in
@@ -585,8 +585,8 @@ object(self)
 		in
 		ctx.e.macro_depth <- ctx.e.macro_depth - 1;
 		ctx.e.with_type_stack <- List.tl ctx.e.with_type_stack;
-		let old = ctx.com.error_ext in
-		ctx.com.error_ext <- (fun err ->
+		let old = (Common.error_ext ctx.com) in
+		let restore_error_ext = Common.push_error_ext ctx.com (fun err ->
 			let ep = err.err_pos in
 			(* display additional info in the case the error is not part of our original call *)
 			if ep.pfile <> p.pfile || ep.pmax < p.pmin || ep.pmin > p.pmax then begin
@@ -595,16 +595,16 @@ object(self)
 				else
 					old { err with err_sub = (make_error (Custom (compl_msg "Called from macro here")) p) :: err.err_sub }
 			end else
-				old err;
-		);
+				old err
+		) in
 		let e = try
 			f()
 		with exc ->
-			ctx.com.error_ext <- old;
+			restore_error_ext ();
 			!ethis_f();
 			raise exc
 		in
-		ctx.com.error_ext <- old;
+		restore_error_ext ();
 		!ethis_f();
 		e
 
@@ -653,7 +653,7 @@ object(self)
 				else
 					default t
 				in
-			begin match a.a_call,a.a_impl with
+			begin match (TAccess.Members.abstract a).a_call,a.a_impl with
 			| Some cf,Some c ->
 				let e_static = Builder.make_static_this c e.epos in
 				let fa = FieldAccess.create e_static cf (FHAbstract(a,tl,c)) false e.epos in

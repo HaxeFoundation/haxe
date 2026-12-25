@@ -64,7 +64,7 @@ class TestCase implements ITest implements ITestCase {
 	var testDir:String;
 	var lastResult:HaxeServerRequestResult;
 	var messages:Array<String> = [];
-	var errorMessages = [];
+	var errorMessages:Array<String> = [];
 	var notifications:Array<JsonRpcNotification> = [];
 
 	static var i:Int = 0;
@@ -100,6 +100,7 @@ class TestCase implements ITest implements ITestCase {
 			case FileChanged(file): 'FileChanged $file';
 			case Shadowed(file): 'Shadowed $file';
 			case LibraryChanged: 'LibraryChanged';
+			case ReadChanged(node): 'ReadChanged $node';
 		}
 	}
 

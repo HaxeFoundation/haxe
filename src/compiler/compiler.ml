@@ -4,7 +4,7 @@ open Common
 open ParsedArg
 
 let error_ext com (err : Error.error) =
-	com.error_ext err
+	(Common.error_ext com) err
 
 let error com msg p =
 	error_ext com (Error.make_error (Custom msg) p)
@@ -15,7 +15,7 @@ let has_error com =
 let handle_diagnostics com ?(diagnostics_kind = MessageKind.DKCompilerMessage) msg p message_kind =
 	com.part_scope.has_error <- true;
 	add_diagnostics_message ~diagnostics_kind com msg p message_kind;
-	match com.part_scope.report_mode with
+	match (Common.report_mode com) with
 	| RMDiagnostics _ -> DisplayOutput.emit_diagnostics com
 	| _ -> die "" __LOC__
 
@@ -28,7 +28,7 @@ let run_or_diagnose com f =
 			Error.recurse_error (fun depth err ->
 				add_diagnostics_message ~depth com (Error.error_msg err.err_message) err.err_pos MKError
 			) err;
-			(match com.part_scope.report_mode with
+			(match (Common.report_mode com) with
 			| RMDiagnostics _ -> DisplayOutput.emit_diagnostics com
 			| _ -> die "" __LOC__)
 		| Parser.Error(msg,p) ->
@@ -175,7 +175,7 @@ module Setup = struct
 		) com.defines.values;
 		Buffer.truncate buffer (Buffer.length buffer - 1);
 		Common.log com (Buffer.contents buffer);
-		com.callbacks#run com.error_ext com.callbacks#get_before_typer_create;
+		com.callbacks#run (Common.error_ext com) com.callbacks#get_before_typer_create;
 		TyperEntry.create com macros
 
 	let executable_path() =
@@ -231,7 +231,7 @@ module Setup = struct
 		com.info <- CompilerMessage.default_info_handler com;
 		com.warning <- CompilerMessage.default_warning_handler com;
 		com.error_ext <- CompilerMessage.default_error_handler com;
-		com.error <- (fun msg p -> com.error_ext (Error.make_error (Custom msg) p));
+		com.error <- (fun msg p -> (Common.error_ext com) (Error.make_error (Custom msg) p));
 		let filter_messages = (fun keep_errors predicate -> (List.filter (fun cm ->
 			(match cm_severity cm with
 			| MessageSeverity.Error -> keep_errors;
@@ -249,7 +249,8 @@ module Setup = struct
 end
 
 let check_defines com =
-	if defined com Define.DisableParallelism then Parallel.enable := false;
+	(* applies to each compilation of a server, not to the ones after it *)
+	Parallel.enable := not (defined com Define.DisableParallelism);
 	PMap.iter (fun k v ->
 		try
 			let reason = Hashtbl.find Define.deprecation_lut k in
@@ -268,14 +269,22 @@ let check_defines com =
 (** Creates the typer context and types [classes] into it. *)
 let do_type com mctx actx display_file_dot_path =
 	let cs = com.cs in
+	(* the dependencies are dumped with the fingerprints, and kept by the
+	   compilation server *)
+	DepRecord.reset ();
+	MacroApi.typing_done := false;
+	DepRecord.enabled := Common.defined com Define.DumpFingerprints || (com.sctx.is_server && Sys.getenv_opt "HAXE_RECORD" <> Some "off");
+	TypeloadParse.record_fingerprints := !DepRecord.enabled;
 	CommonCache.maybe_add_context_sign cs com "before_init_macros";
 	enter_stage com CInitMacrosStart;
 	ServerMessage.compiler_stage com;
 	Setup.init_native_libs com actx.hxb_libs;
+	MacroContext.Interp.set_init_phase_done false;
 	let mctx = List.fold_left (fun mctx path ->
 		Some (MacroContext.call_init_macro com mctx path)
 	) mctx (List.rev actx.config_macros) in
 	enter_stage com CInitMacrosDone;
+	MacroContext.Interp.set_init_phase_done true;
 	check_defines com;
 	update_platform_config com; (* make sure to adapt all flags changes defined during init macros *)
 	ServerMessage.compiler_stage com;
@@ -290,12 +299,12 @@ let do_type com mctx actx display_file_dot_path =
 	CommonCache.lock_signature com "after_init_macros";
 	Option.may (fun mctx -> MacroContext.finalize_macro_api tctx mctx) mctx;
 	(try begin
-		com.callbacks#run com.error_ext com.callbacks#get_after_init_macros;
+		com.callbacks#run (Common.error_ext com) com.callbacks#get_after_init_macros;
 		run_or_diagnose com (fun () ->
 			if com.display.dms_kind <> DMNone then DisplayTexpr.check_display_file tctx cs;
 			List.iter (fun cpath ->
 				ignore(tctx.Typecore.g.Typecore.do_load_module tctx cpath null_pos);
-				Typecore.flush_pass tctx.g PBuildClass "actx.classes"
+				Typecore.run_stages tctx.g StageTypes "actx.classes"
 			) (List.rev actx.classes);
 			Finalization.finalize tctx;
 		);
@@ -367,7 +376,16 @@ let compile com actx sctx =
 		if actx.cmds = [] && not actx.did_something then actx.raise_usage();
 	end else begin
 		(* Actual compilation starts here *)
-		let (tctx,display_file_dot_path) = Timer.time com.timer_ctx ["typing"] (do_type com mctx actx) display_file_dot_path in
+		let (tctx,display_file_dot_path) = try
+			Timer.time com.timer_ctx ["typing"] (do_type com mctx actx) display_file_dot_path
+		with e when e != NodeGraph.Retry ->
+			ServerCache.retry_if_assumed ~stopped:true com;
+			raise e
+		in
+		(* also when typing reported errors, which stop the compilation here *)
+		FingerprintDump.maybe_dump com;
+		ServerCache.store_graph com;
+		DepRecord.reset ();
 		if DisplayProcessing.handle_display_after_typing com tctx display_file_dot_path then raise CompilerMessage.Abort;
 		let ectx = ExceptionInit.create_exception_context tctx in
 		finalize_typing com tctx;
@@ -398,7 +416,7 @@ let compile com actx sctx =
 		ServerMessage.compiler_stage com;
 	end;
 	Sys.catch_break false;
-	com.callbacks#run com.error_ext com.callbacks#get_after_generation;
+	com.callbacks#run (Common.error_ext com) com.callbacks#get_after_generation;
 	if not actx.no_output then begin
 		if actx.cmds <> [] then ServerCache.resolve_class_paths sctx com;
 		List.iter (fun c ->
@@ -452,7 +470,7 @@ with
 		error com ("Error: No completion point was found") null_pos
 	| DisplayException.DisplayException dex ->
 		DisplayOutput.handle_display_exception com dex
-	| CompilerMessage.Abort | Out_of_memory | EvalTypes.Sys_exit _ | Hlinterp.Sys_exit _ | DisplayJson.JsonCompleted as exc ->
+	| CompilerMessage.Abort | Out_of_memory | EvalTypes.Sys_exit _ | Hlinterp.Sys_exit _ | DisplayJson.JsonCompleted | NodeGraph.Retry as exc ->
 		(* We don't want these to be caught by the catchall below *)
 		raise exc
 	| e when (try Sys.getenv "OCAMLRUNPARAM" <> "b" with _ -> true) && not Helper.is_debug_run ->
@@ -473,7 +491,7 @@ let finalize com =
 
 module ContextFlush = struct
 	let flush_context com =
-		match com.part_scope.report_mode with
+		match (Common.report_mode com) with
 		| RMDiagnostics _ ->
 			(* In diagnostics mode, messages are already in the unified buffer.
 			   Output happens via DisplayOutput.emit_diagnostics, not flush_messages. *)

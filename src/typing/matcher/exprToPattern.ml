@@ -107,11 +107,11 @@ let rec make pctx toplevel t e =
 	let con_fields fl p = ConFields fl,p in
 	let get_enumerable_idents () = match follow t with
 		| TEnum(en,_) ->
-			en.e_names
+			(TAccess.Members.enum_names en)
 		| TAbstract({a_impl = Some c} as a,pl) when a.a_enum ->
 			ExtList.List.filter_map (fun cf ->
 				if has_class_field_flag cf CfImpl && has_class_field_flag cf CfEnum then Some cf.cf_name else None
-			) c.cl_ordered_statics
+			) (TAccess.Members.ordered_statics c)
 		| _ ->
 			[]
 	in
@@ -155,19 +155,19 @@ let rec make pctx toplevel t e =
 		if pctx.is_postfix_match then DKMarked else DKPattern toplevel
 	in
 	let catch_errors p =
-		let old = ctx.com.error_ext in
+		let old = (Common.error_ext ctx.com) in
 		let restore_report_mode = disable_report_mode ctx.com in
-		ctx.com.error_ext <- (fun err ->
+		let restore_error_ext = Common.push_error_ext ctx.com (fun err ->
 			let ep = err.err_pos in
 			(* The error might not actually come from here, let's check the position (issue #12098). *)
 			if ep.pfile <> p.pfile || ep.pmax < p.pmin || ep.pmin > p.pmax then
 				old err
 			else
 				raise Exit
-		);
+		) in
 		(fun () ->
 			restore_report_mode();
-			ctx.com.error_ext <- old
+			restore_error_ext ()
 		)
 	in
 	let try_typing e =
@@ -361,13 +361,13 @@ let rec make pctx toplevel t e =
 					PMap.iter (fun _ cf -> collect_field cf cf.cf_type filter) an.a_fields
 				| TInst(c,tl) ->
 					let rec loop c tl =
-						(match c.cl_super with
+						(match (TAccess.Header.super c) with
 							| Some (csup,tlsup) -> loop csup (List.map (apply_params c.cl_params tl) tlsup)
 							| _ -> ());
 						List.iter (fun cf ->
 							if Typecore.can_access ctx c cf false then
 								collect_field cf (apply_params c.cl_params tl cf.cf_type) filter
-						) c.cl_ordered_fields
+						) (TAccess.Members.ordered_fields c)
 					in
 					loop c tl
 				| TAbstract({a_impl = Some c} as a,tl) ->
@@ -385,7 +385,7 @@ let rec make pctx toplevel t e =
 					List.iter (fun cf ->
 						if has_class_field_flag cf CfImpl then
 							collect_field cf (apply_params a.a_params tl cf.cf_type) filter
-					) c.cl_ordered_statics;
+					) (TAccess.Members.ordered_statics c);
 				| _ ->
 					raise_typing_error (Printf.sprintf "Cannot field-match against %s" (s_type (print_context()) t)) (pos e)
 			in

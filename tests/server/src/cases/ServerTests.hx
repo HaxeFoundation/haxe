@@ -166,10 +166,29 @@ class ServerTests extends TestCase {
 		runHaxe(args);
 		runHaxeJson([], ServerMethods.Invalidate, {file: new FsPath("Dependency.hx")});
 		runHaxe(args);
-		assertSkipping("WithDependency", DependencyDirty("Dependency - Tainted server/invalidate"));
-		// assertNotCacheModified("Dependency");
+		// typed again, but what WithDependency read from it did not change
+		assertSkipping("Dependency", Tainted("server/invalidate"));
+		assertReuse("WithDependency");
 		runHaxe(args);
 		assertReuse("Dependency");
+		assertReuse("WithDependency");
+		// the inferred signature of get is computed with its body: it stays String
+		vfs.putContent("Dependency.hx", getTemplate("Dependency.hx").replace("Hello World", "Hello"));
+		runHaxeJson([], ServerMethods.Invalidate, {file: new FsPath("Dependency.hx")});
+		runHaxe(args);
+		assertReuse("WithDependency");
+		// and it changes: compiled again
+		vfs.putContent("Dependency.hx", getTemplate("Dependency.hx").replace('"Hello World"', "1"));
+		runHaxeJson([], ServerMethods.Invalidate, {file: new FsPath("Dependency.hx")});
+		runHaxe(args);
+		assertSkipping("WithDependency", ReadChanged("Dependency.get (static)\tsig"));
+		// with a declared return type, a body change stays in its module
+		vfs.putContent("Dependency.hx", getTemplate("Dependency.hx").replace("get()", "get():String"));
+		runHaxeJson([], ServerMethods.Invalidate, {file: new FsPath("Dependency.hx")});
+		runHaxe(args);
+		vfs.putContent("Dependency.hx", getTemplate("Dependency.hx").replace("get()", "get():String").replace("Hello World", "Hello"));
+		runHaxeJson([], ServerMethods.Invalidate, {file: new FsPath("Dependency.hx")});
+		runHaxe(args);
 		assertReuse("WithDependency");
 	}
 
@@ -228,7 +247,8 @@ class ServerTests extends TestCase {
 		runHaxeJson([], ServerMethods.Invalidate, {file: new FsPath("BuildMacro.hx")});
 		runHaxe(args);
 		// assertNotCacheModified("BuildMacro");
-		assertSkipping("BuiltClass", DependencyDirty("BuildMacro - Tainted server/invalidate"));
+		// its members ran the macro, whose module was invalidated
+		assertSkipping("BuiltClass", ReadChanged("executed BuildMacro.build (static)"));
 		assertSkipping("BuildMacro", Tainted("server/invalidate"));
 	}
 
@@ -252,13 +272,10 @@ class ServerTests extends TestCase {
 		assertSuccess();
 	}
 
-	@:variant("InMemory", true)
-	@:variant("Hxb", false)
-	function testCachedModulesList(inMemory:Bool) {
+	function testCachedModulesList(_) {
 		vfs.putContent("Main.hx", "class Main { static function main() Dep.f(); }");
 		vfs.putContent("Dep.hx", "class Dep { public static function f() {} }");
 		var args = ["--main", "Main", "--no-output"];
-		args = args.concat(inMemory ? ["-D", "disable-hxb-cache"] : ["--undefine", "disable-hxb-cache"]);
 		runHaxe(args);
 		assertSuccess();
 		final sig = runHaxeJson(args, ServerMethods.Contexts, null).find(ctx -> ctx.desc == "after_init_macros").signature;
@@ -269,25 +286,15 @@ class ServerTests extends TestCase {
 		Assert.isTrue(dep.dependents.exists(m -> m.path == "Main"));
 	}
 
-	@:variant("InMemory", true)
-	@:variant("Hxb", false)
-	function testDisplayModuleRecache(inMemory:Bool) {
+	function testDisplayModuleRecache(_) {
 		vfs.putContent("HelloWorld.hx", getTemplate("HelloWorld.hx"));
 		var args = ["--main", "HelloWorld", "--interp"];
-		if (inMemory)
-			args = args.concat(["-D", "disable-hxb-cache"]);
-		else
-			args = args.concat(["--undefine", "disable-hxb-cache"]);
 
 		runHaxe(args);
 		runHaxe(args);
 		assertReuse("HelloWorld");
 
 		var displayArgs = ["--main", "HelloWorld", "--interp"];
-		if (inMemory)
-			displayArgs = displayArgs.concat(["-D", "disable-hxb-cache"]);
-		else
-			displayArgs = displayArgs.concat(["--undefine", "disable-hxb-cache"]);
 
 		runHaxeJson(displayArgs, DisplayMethods.Hover, {file: new FsPath("HelloWorld.hx"), offset: 64});
 		runHaxe(args);
@@ -300,6 +307,33 @@ class ServerTests extends TestCase {
 		runHaxe(args);
 
 		assertSkipping("HelloWorld", Tainted("server/invalidate"));
+	}
+
+	function testCompletionLoadsUncachedModule() {
+		var source = 'class Main { static function main() { trace(new haxe.Template("")); } }';
+		vfs.putContent("Main.hx", source);
+		var args = ["--main", "Main", "--js", "out.js"];
+		runHaxe(args);
+		assertSuccess();
+		runHaxeJson(args, DisplayMethods.Completion, {file: new FsPath("Main.hx"), offset: source.indexOf("haxe.") + 5, wasAutoTriggered: true});
+		runHaxe(args);
+		assertSuccess();
+	}
+
+	function testToplevelCompletionAfterInvalidate() {
+		vfs.putContent("Main.hx", "class Main { static function main() { Other.f(); } }");
+		vfs.putContent("Other.hx", "class Other { public static function f() { Sys.println(file()); } static function file(?p:haxe.PosInfos) return p.fileName; }");
+		var third = "class Third { static function f() { var x = 1; x; } }";
+		vfs.putContent("Third.hx", third);
+		var args = ["--main", "Main", "--interp"];
+		runHaxe(args);
+		assertHasPrint("Other.hx");
+		var completion = {file: new FsPath("Third.hx"), offset: third.indexOf("x;"), wasAutoTriggered: false};
+		runHaxeJson(args, DisplayMethods.Completion, completion);
+		runHaxeJson([], ServerMethods.Invalidate, {file: new FsPath("Other.hx")});
+		runHaxeJson(args, DisplayMethods.Completion, completion);
+		runHaxe(args);
+		assertHasPrint("Other.hx");
 	}
 
 	function testMutuallyDependent() {

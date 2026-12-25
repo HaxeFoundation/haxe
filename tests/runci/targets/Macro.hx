@@ -7,6 +7,8 @@ class Macro {
 	static public function run(args:Array<String>) {
 		runCommand("haxe", ["compile-macro.hxml", "--hxb", "bin/hxb/eval.zip"].concat(args));
 		runCommand("haxe", ["compile-macro.hxml", "--hxb-lib", "bin/hxb/eval.zip"].concat(args));
+		// typing on one domain (parallel typing is the default)
+		runCommand("haxe", ["compile-macro.hxml", "-D", "parallel-typing=0"].concat(args));
 
 		haxelibInstallGit("Simn", "haxeserver");
 
@@ -54,6 +56,9 @@ class Macro {
 		runCommand("haxelib", ["newrepo"]);
 		runCommand("haxelib", ["install", "tests.hxml", "--always"]);
 		runCommand("haxelib", ["dev", "tink_core", "."]);
+		for (lib in ["tink_macro", "tink_syntaxhub", "tink_unittest", "deep_equal"])
+			patchLibrary(lib);
+		patchLibrary("tink_core", ".");
 		runCommand("haxe", ["tests.hxml", "-w", "-WDeprecated", "--interp", "--macro", "addMetadata('@:exclude','Futures','testDelay')"]);
 
 		changeDirectory(partyDir);
@@ -61,6 +66,7 @@ class Macro {
 		changeDirectory("hxcoro");
 		runCommand("haxelib", ["newrepo"]);
 		runCommand("haxelib", ["git", "utest", "https://github.com/haxe-utest/utest.git"]);
+		patchLibrary("utest");
 		runCommand("haxelib", ["dev", "hxcoro", "."]);
 		runCommand("haxe", ["--cwd", "tests", "build-eval.hxml"]);
 		runCommand("haxe", ["--cwd", "tests", "build-eval.hxml", "--hxb", "bin/test.hxb"]);

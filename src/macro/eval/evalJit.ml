@@ -70,6 +70,21 @@ let local_slot jit e = match e.eexpr with
 	| TConst TThis -> Some (get_slot jit 0 e.epos)
 	| _ -> None
 
+(* [exec] reading or changing a static variable (see [EvalValue.on_shared_state]) *)
+let shared_state exec env =
+	!on_shared_state (fun () -> "static");
+	exec env
+
+(* [exec] reading the static variable at slot [i] of [proto] *)
+let static_read_state proto i exec env =
+	if is_shared_static proto i then shared_static_read proto i;
+	exec env
+
+(* [exec] changing it *)
+let static_write_state proto i exec env =
+	if is_shared_static proto i then shared_static_write proto i;
+	exec env
+
 let rec op_assign ctx jit e1 e2 = match e1.eexpr with
 	| TLocal var ->
 		let exec = jit_expr jit false e2 in
@@ -84,7 +99,8 @@ let rec op_assign ctx jit e1 e2 = match e1.eexpr with
 				emit_bytes_length_write exec1 exec2
 			| FStatic({cl_path=path},_) | FEnum({e_path=path},_) ->
 				let proto = get_static_prototype jit.ctx (path_hash path) ef.epos in
-				emit_proto_field_write proto (get_proto_field_index proto name) exec2
+				let i = get_proto_field_index proto name in
+				static_write_state proto i (emit_proto_field_write proto i exec2)
 			| FInstance(c,_,_) when not (has_class_flag c CInterface) ->
 				let proto = get_instance_prototype jit.ctx (path_hash c.cl_path) ef.epos in
 				let i = get_instance_field_index proto name ef.epos in
@@ -144,7 +160,8 @@ and op_assign_op ?binop jit op e1 e2 prefix = match e1.eexpr with
 		begin match fa with
 			| FStatic({cl_path=path},_) ->
 				let proto = get_static_prototype jit.ctx (path_hash path) ef.epos in
-				emit_proto_field_read_write proto (get_proto_field_index proto name) exec2 op prefix
+				let i = get_proto_field_index proto name in
+				static_write_state proto i (emit_proto_field_read_write proto i exec2 op prefix)
 			| FInstance(c,_,_) when not (has_class_flag c CInterface) ->
 				let proto = get_instance_prototype jit.ctx (path_hash c.cl_path) ef.epos in
 				let i = get_instance_field_index proto name ef.epos in
@@ -337,7 +354,11 @@ and jit_expr jit return e =
 	| TTypeExpr mt ->
 		let key = path_hash (t_infos mt).mt_path in
 		let proto = get_static_prototype_as_value jit.ctx key e.epos in
-		emit_type_expr proto
+		(* a type as a value: reflection can read its members *)
+		begin match (if ctx.is_macro then DepRecord.exec_recorder (s_type_path (t_infos mt).mt_path) "exec-members" else None) with
+		| Some r -> let f = emit_type_expr proto in (fun env -> r (DomainLocal.get current_epoch); f env)
+		| None -> emit_type_expr proto
+		end
 	| TFunction tf ->
 		let jit_closure = EvalJitContext.create ctx in
 		jit.num_closures <- jit.num_closures + 1;
@@ -626,7 +647,15 @@ and jit_expr jit return e =
 		with Not_found ->
 			let fnew = get_instance_constructor jit.ctx key e.epos in
 			let proto = get_instance_prototype jit.ctx key e.epos in
-			let v = AtomicLazy.from_fun (fun () -> match AtomicLazy.force fnew with VFunction (f,_) -> f | v -> cannot_call v e.epos) in
+			(* the expansion depends on the members of the classes it instantiates *)
+			let recorders = if not ctx.is_macro then [] else
+				let rec loop c = (match DepRecord.exec_recorder (s_type_path c.cl_path) "exec-members" with Some r -> [r] | None -> []) @ (match c.cl_super with Some (c,_) -> loop c | None -> []) in
+				loop c
+			in
+			let v = AtomicLazy.from_fun (fun () -> match AtomicLazy.force fnew with
+				| VFunction (f,_) ->
+					if recorders = [] then f else (fun vl -> let e = DomainLocal.get current_epoch in List.iter (fun r -> r e) recorders; f vl)
+				| v -> cannot_call v e.epos) in
 			emit_constructor_call ctx.max_stack_depth proto v execs e.epos
 		end
 	(* read *)
@@ -643,7 +672,15 @@ and jit_expr jit return e =
 				end
 			| FInstance({cl_path=(["eval"],"Vector")},_,{cf_name="length"}) -> emit_vector_length_read (jit_expr jit false e1) e1.epos
 			| FInstance({cl_path=(["haxe";"io"],"Bytes")},_,{cf_name="length"}) -> emit_bytes_length_read (jit_expr jit false e1) e1.epos
-			| FStatic({cl_path=path},_) | FEnum({e_path=path},_)
+			| FStatic({cl_path=path},cf) ->
+				let proto = get_static_prototype ctx (path_hash path) e1.epos in
+				let i = get_proto_field_index proto name in
+				let exec = emit_proto_field_read proto i in
+				begin match cf.cf_kind with
+					| Method (MethNormal | MethInline | MethMacro) -> exec
+					| _ -> static_read_state proto i exec
+				end
+			| FEnum({e_path=path},_)
 			| FInstance({cl_path=path},_,{cf_kind = Method (MethNormal | MethInline)}) ->
 				let proto = get_static_prototype ctx (path_hash path) e1.epos in
 				emit_proto_field_read proto (get_proto_field_index proto name)
@@ -802,7 +839,7 @@ and jit_tfunction jit static pos tf =
 	let fl = Array.of_list (if static then fl else (param_local 0) :: fl) in
 	let e = List.fold_right (fun (v,cto) e -> match cto with
 		| None -> e
-		| Some ct -> concat (Texpr.set_default (ctx.curapi.MacroApi.get_com()).Common.basic v ct e.epos) e
+		| Some ct -> concat (Texpr.set_default ((EvalContext.curapi ctx).MacroApi.get_com()).Common.basic v ct e.epos) e
 	) tf.tf_args tf.tf_expr in
 	let has_final_return el = match List.rev el with
 		| {eexpr = TReturn _} :: _ -> true

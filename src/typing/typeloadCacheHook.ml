@@ -1,17 +1,19 @@
 open Globals
 open TType
-open TyperPass
+open ProgramStage
 open Common
 open TFunctions
 
 type find_module_result =
 	| GoodModule of module_def
 	| BadModule of module_skip_reason
-	| BadBinaryModule of (HxbData.module_cache * module_skip_reason)
-	| BinaryModule of HxbData.module_cache
 	| NoModule
 
-let type_module_hook : (Common.context -> (typer_pass -> (unit -> unit) -> unit) -> path -> pos -> find_module_result) ref = ref (fun _ _ _ _ -> NoModule)
+(* Dirty dependencies of modules reused from the cache, to be typed again (with
+   the compilation context that found them). *)
+let dirty_dependencies : (Common.context * path) list ref = ref []
+
+let type_module_hook : (Common.context -> (stage -> (unit -> unit) -> unit) -> path -> pos -> find_module_result) ref = ref (fun _ _ _ _ -> NoModule)
 
 let create_fake_module com file =
 	let sign = Define.get_signature com.defines in
@@ -31,3 +33,5 @@ let create_fake_module com file =
 	) in
 	com.module_lut#add mdep.m_path mdep;
 	mdep
+(* Whether the compilation server provides cached modules. *)
+let server_active = ref false

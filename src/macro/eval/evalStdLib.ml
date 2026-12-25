@@ -1556,7 +1556,7 @@ module StdLog = struct
 					| _ -> [s]
 				in
 				(Printf.sprintf "%s:%i: %s" file_name line_number (String.concat "," l)) ^ lineEnd in
-		CompilerIo.write_out ((get_ctx()).curapi.MacroApi.get_com()).request_scope.io s;
+		CompilerIo.write_out ((EvalContext.curapi (get_ctx())).MacroApi.get_com()).request_scope.io s;
 		vnull
 	)
 end
@@ -1580,6 +1580,11 @@ let map_key_value_iterator path = vifun0 (fun vthis ->
 	ignore(call_value_on vit (AtomicLazy.force fnew) [vthis]);
 	vit
 )
+
+(* before changing map [vthis] (see [EvalValue.freeze_persistent]) *)
+let map_barrier vthis = match vthis with
+	| VInstance vi -> instance_barrier vi
+	| _ -> ()
 
 module StdIntMap = struct
 	let this vthis = match vthis with
@@ -1613,6 +1618,7 @@ module StdIntMap = struct
 	let keyValueIterator = map_key_value_iterator key_haxe_iterators_map_key_value_iterator
 
 	let remove = vifun1 (fun vthis vkey ->
+		map_barrier vthis;
 		let this = this vthis in
 		let key = decode_int vkey in
 		let b = RuntimeIntHashtbl.mem this key in
@@ -1621,6 +1627,7 @@ module StdIntMap = struct
 	)
 
 	let set = vifun2 (fun vthis vkey vvalue ->
+		map_barrier vthis;
 		RuntimeIntHashtbl.add (this vthis) (decode_int vkey) vvalue;
 		vnull
 	)
@@ -1635,6 +1642,7 @@ module StdIntMap = struct
 	)
 
 	let clear = vifun0 (fun vthis ->
+		map_barrier vthis;
 		RuntimeIntHashtbl.clear (this vthis);
 		vnull
 	)
@@ -1676,6 +1684,7 @@ module StdInt64Map = struct
 	let keyValueIterator = map_key_value_iterator key_haxe_iterators_map_key_value_iterator
 
 	let remove = vifun1 (fun vthis vkey ->
+		map_barrier vthis;
 		let this = this vthis in
 		let key = EvalIntegers.decode_i64 vkey in
 		let b = RuntimeInt64Hashtbl.mem this key in
@@ -1684,6 +1693,7 @@ module StdInt64Map = struct
 	)
 
 	let set = vifun2 (fun vthis vkey vvalue ->
+		map_barrier vthis;
 		RuntimeInt64Hashtbl.add (this vthis) (EvalIntegers.decode_i64 vkey) vvalue;
 		vnull
 	)
@@ -1698,6 +1708,7 @@ module StdInt64Map = struct
 	)
 
 	let clear = vifun0 (fun vthis ->
+		map_barrier vthis;
 		RuntimeInt64Hashtbl.clear (this vthis);
 		vnull
 	)
@@ -1740,6 +1751,7 @@ module StdStringMap = struct
 	let keyValueIterator = map_key_value_iterator key_haxe_iterators_map_key_value_iterator
 
 	let remove = vifun1 (fun vthis vkey ->
+		map_barrier vthis;
 		let this = this vthis in
 		let key = decode_vstring vkey in
 		let b = RuntimeStringHashtbl.mem this key in
@@ -1748,6 +1760,7 @@ module StdStringMap = struct
 	)
 
 	let set = vifun2 (fun vthis vkey vvalue ->
+		map_barrier vthis;
 		RuntimeStringHashtbl.add (this vthis) (decode_vstring vkey) vvalue;
 		vnull
 	)
@@ -1762,6 +1775,7 @@ module StdStringMap = struct
 	)
 
 	let clear = vifun0 (fun vthis ->
+		map_barrier vthis;
 		RuntimeStringHashtbl.clear (this vthis);
 		vnull
 	)
@@ -1803,6 +1817,7 @@ module StdObjectMap = struct
 	let keyValueIterator = map_key_value_iterator key_haxe_iterators_map_key_value_iterator
 
 	let remove = vifun1 (fun vthis vkey ->
+		map_barrier vthis;
 		let this = this vthis in
 		let b = ValueHashtbl.mem this vkey in
 		ValueHashtbl.remove this vkey;
@@ -1810,6 +1825,7 @@ module StdObjectMap = struct
 	)
 
 	let set = vifun2 (fun vthis vkey vvalue ->
+		map_barrier vthis;
 		ValueHashtbl.replace (this vthis) vkey vvalue;
 		vnull
 	)
@@ -1824,6 +1840,7 @@ module StdObjectMap = struct
 	)
 
 	let clear = vifun0 (fun vthis ->
+		map_barrier vthis;
 		ValueHashtbl.reset (this vthis);
 		vnull
 	)
@@ -2138,14 +2155,17 @@ module StdReflect = struct
 
 	let copy = vfun1 (fun o -> match vresolve o with
 		| VNull -> VNull
-		| VObject o -> VObject { o with ofields = Array.copy o.ofields }
+		| VObject o -> VObject { o with ofields = Array.copy o.ofields; omark = 0 }
 		| VInstance vi -> vinstance {
 			ifields = Array.copy vi.ifields;
 			iproto = vi.iproto;
 			ikind = vi.ikind;
+			(* the copy shares what its kind holds (a map...), and its frozen
+			   group or journal (not the identity of an object of the base) *)
+			imark = (match vi.ikind with INormal -> 0 | _ -> if vi.imark < base_mark then vi.imark else 0);
 		}
 		| VString _ -> o
-		| VArray va -> VArray { va with avalues = Array.copy va.avalues }
+		| VArray va -> VArray { va with avalues = Array.copy va.avalues; amark = 0 }
 		| VVector vv -> VVector (Array.copy vv)
 		| _ -> unexpected_value o "object"
 	)
@@ -2154,6 +2174,7 @@ module StdReflect = struct
 		let name = hash (decode_vstring name).sstring in
 		match vresolve o with
 		| VObject o ->
+			object_barrier o;
 			begin match o.oproto with
 			| OProto proto ->
 				let found = ref false in
@@ -2262,15 +2283,15 @@ module StdResource = struct
 	open Common
 
 	let listNames = vfun0 (fun () ->
-		encode_array (List.map create_unknown (hashtbl_keys ((get_ctx()).curapi.MacroApi.get_com()).resources))
+		encode_array (List.map create_unknown (hashtbl_keys ((EvalContext.curapi (get_ctx())).MacroApi.get_com()).resources))
 	)
 
 	let getString = vfun1 (fun name ->
-		try ((create_unknown (Hashtbl.find ((get_ctx()).curapi.MacroApi.get_com()).resources (decode_string name)))) with Not_found -> vnull
+		try ((create_unknown (Hashtbl.find ((EvalContext.curapi (get_ctx())).MacroApi.get_com()).resources (decode_string name)))) with Not_found -> vnull
 	)
 
 	let getBytes = vfun1 (fun name ->
-		try encode_bytes (Bytes.unsafe_of_string (Hashtbl.find ((get_ctx()).curapi.MacroApi.get_com()).resources (decode_string name))) with Not_found -> vnull
+		try encode_bytes (Bytes.unsafe_of_string (Hashtbl.find ((EvalContext.curapi (get_ctx())).MacroApi.get_com()).resources (decode_string name))) with Not_found -> vnull
 	)
 end
 
@@ -2850,7 +2871,7 @@ module StdSys = struct
 
 	let _command = vfun1 (fun cmd ->
 		let cmd = decode_string cmd in
-		vint (((get_ctx()).curapi.get_com()).run_command ?cwd:(Atomic.get Vfs.macro_cwd) cmd)
+		vint (((EvalContext.curapi (get_ctx())).get_com()).run_command ?cwd:(Atomic.get Vfs.macro_cwd) cmd)
 	)
 
 	let cpuTime = vfun0 (fun () -> vfloat (Sys.time()))
@@ -2872,7 +2893,7 @@ module StdSys = struct
 	let getChar = vfun1 (fun echo ->
 		let echo = decode_bool echo in
 		let ctx = get_ctx() in
-		let com = ctx.curapi.get_com() in
+		let com = (EvalContext.curapi ctx).get_com() in
 		vint (CompilerIo.getch com.request_scope.io echo)
 	)
 
@@ -2895,21 +2916,21 @@ module StdSys = struct
 
 	let print = vfun1 (fun v ->
 		let ctx = get_ctx() in
-		let com = ctx.curapi.get_com() in
+		let com = (EvalContext.curapi ctx).get_com() in
 		CompilerIo.write_out com.request_scope.io (value_string v);
 		vnull
 	)
 
 	let println = vfun1 (fun v ->
 		let ctx = get_ctx() in
-		let com = ctx.curapi.get_com() in
+		let com = (EvalContext.curapi ctx).get_com() in
 		CompilerIo.write_out com.request_scope.io (value_string v ^ lineEnd);
 		vnull
 	)
 
 	let programPath = vfun0 (fun () ->
 		let ctx = get_ctx() in
-		let com = ctx.curapi.get_com() in
+		let com = (EvalContext.curapi ctx).get_com() in
 		match com.main.main_file with
 		| Some file ->
 			create_unknown (Extc.get_full_path file)
@@ -2942,19 +2963,19 @@ module StdSys = struct
 
 	let stderr = vfun0 (fun () ->
 		let ctx = get_ctx() in
-		let com = ctx.curapi.get_com() in
+		let com = (EvalContext.curapi ctx).get_com() in
 		encode_instance key_sys_io_FileOutput ~kind:(IOutChannel (CompilerIo.get_stderr com.request_scope.io))
 	)
 
 	let stdin = vfun0 (fun () ->
 		let ctx = get_ctx() in
-		let com = ctx.curapi.get_com() in
+		let com = (EvalContext.curapi ctx).get_com() in
 		encode_instance key_sys_io_FileInput ~kind:(IInChannel (CompilerIo.get_stdin com.request_scope.io,ref false))
 	)
 
 	let stdout = vfun0 (fun () ->
 		let ctx = get_ctx() in
-		let com = ctx.curapi.get_com() in
+		let com = (EvalContext.curapi ctx).get_com() in
 		encode_instance key_sys_io_FileOutput ~kind:(IOutChannel (CompilerIo.get_stdout com.request_scope.io))
 	)
 
@@ -3068,19 +3089,24 @@ module StdTls = struct
 		| VInstance {ikind = ITls i} -> i
 		| _ -> unexpected_value vthis "Thread"
 
+	(* the domains running macros share the storage of the main thread (see
+	   [eval_main_storage]) *)
+	let mutex = Mutex.create ()
+
+	let storage eval = match eval.eval_main_storage with
+		| Some s -> s
+		| None -> eval.eval_storage
+
 	let get_value = vifun0 (fun vthis ->
 		ignore (this vthis);
-		try
-			let eval = get_eval (get_ctx()) in
-			TlsStorage.find eval.eval_storage vthis
-		with Not_found ->
-			vnull
+		let s = storage (get_eval (get_ctx())) in
+		Mutex.protect mutex (fun () -> try TlsStorage.find s vthis with Not_found -> vnull)
 	)
 
 	let set_value = vifun1 (fun vthis v ->
 		ignore (this vthis);
-		let eval = get_eval (get_ctx()) in
-		TlsStorage.replace eval.eval_storage vthis v;
+		let s = storage (get_eval (get_ctx())) in
+		Mutex.protect mutex (fun () -> TlsStorage.replace s vthis v);
 		v
 	)
 end
@@ -3477,7 +3503,28 @@ module StdNativeString = struct
 	)
 end
 
+(* the classes whose static functions read or change what the macros share
+   (output, files, processes, the environment, random numbers, resources) *)
+let shared_state_paths = [
+	(["haxe"],"Log"); ([],"Sys"); (["sys";"io"],"File"); (["sys"],"FileSystem");
+	(["haxe"],"Resource"); ([],"Math"); ([],"Std");
+]
+
+let shared_state_function path name v =
+	let shared = List.mem path shared_state_paths && match path with
+		| ([],("Math" | "Std")) -> name = "random"
+		(* reading files or the environment does not change what another macro sees *)
+		| (["sys"],"FileSystem") -> not (List.mem name ["exists";"stat";"fullPath";"absolutePath";"isDirectory";"readDirectory"])
+		| (["sys";"io"],"File") -> not (List.mem name ["getContent";"getBytes"])
+		| ([],"Sys") -> not (List.mem name ["getEnv";"environment";"systemName";"getCwd";"time";"cpuTime";"programPath";"executablePath";"args"])
+		| _ -> true
+	in
+	match v with
+	| VFunction (f,static) when shared -> VFunction ((fun vl -> !on_shared_state (fun () -> "std " ^ s_type_path path ^ "." ^ name); f vl),static)
+	| _ -> v
+
 let init_fields builtins path static_fields instance_fields =
+	let static_fields = List.map (fun (name,v) -> name,shared_state_function path name v) static_fields in
 	let map (name,v) = (hash name,v) in
 	let path = path_hash path in
 	builtins.static_builtins <- IntMap.add path (List.map map static_fields) builtins.static_builtins;
@@ -3595,6 +3642,7 @@ let init_constructors builtins =
 	add key_sys_io__Process_NativeProcess
 		(fun vl -> match vl with
 			| [cmd;args] ->
+				!on_shared_state (fun () -> "process");
 				let cmd = decode_string cmd in
 				let args = match args with
 					| VNull -> None

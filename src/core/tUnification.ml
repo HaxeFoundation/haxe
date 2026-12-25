@@ -109,7 +109,8 @@ let default_unification_context () = {
 }
 
 (* Unify like targets (e.g. Java) probably would. *)
-let native_unification_context = {
+(* Its stacks are local to the domain using it. *)
+let native_unification_context_key = Domain.DLS.new_key (fun () -> {
 	allow_transitive_cast   = false;
 	allow_abstract_cast     = false;
 	allow_dynamic_to_cast   = false;
@@ -128,7 +129,9 @@ let native_unification_context = {
 	abstract_cast_stack     = new_rec_stack();
 	unify_new_monos         = new_rec_stack();
 	apply_params_stack      = ref [];
-}
+})
+
+let native_unification_context () = Domain.DLS.get native_unification_context_key
 
 module Monomorph = struct
 	let create () = {
@@ -645,11 +648,11 @@ let rec type_eq uctx a b =
 		type_eq_params uctx a b tl1 tl2
 	| TType (t,tl) , _ when can_follow a ->
 		rec_stack uctx.eq_stack (a,b) (fast_eq_pair (a,b))
-			(fun() -> try_apply_params_rec uctx.apply_params_stack t.t_params tl t.t_type (fun a -> type_eq uctx a b))
+			(fun() -> if !DepRecord.enabled then DepRecord.record_type t.t_path "header"; try_apply_params_rec uctx.apply_params_stack t.t_params tl t.t_type (fun a -> type_eq uctx a b))
 			(fun l -> error (cannot_unify a b :: l))
 	| _ , TType (t,tl) when can_follow b ->
 		rec_stack uctx.eq_stack (a,b) (fast_eq_pair (a,b))
-			(fun() -> try_apply_params_rec uctx.apply_params_stack t.t_params tl t.t_type (type_eq uctx a))
+			(fun() -> if !DepRecord.enabled then DepRecord.record_type t.t_path "header"; try_apply_params_rec uctx.apply_params_stack t.t_params tl t.t_type (type_eq uctx a))
 			(fun l -> error (cannot_unify a b :: l))
 	| TEnum (e1,tl1) , TEnum (e2,tl2) ->
 		if e1 != e2 && not (param = EqCoreType && e1.e_path = e2.e_path) then error [cannot_unify a b];
@@ -690,7 +693,7 @@ let rec type_eq uctx a b =
 			| _ -> ()
 			);
 			let fields = match !(a1.a_status) with
-				| ClassStatics c -> c.cl_statics
+				| ClassStatics c -> (TAccess.Members.statics c)
 				| _ -> a1.a_fields
 			in
 			PMap.iter (fun n f1 ->
@@ -789,12 +792,12 @@ let rec unify (uctx : unification_context) a b =
 	| TType (t,tl) , _ ->
 		rec_stack uctx.unify_stack (a,b)
 			(fun(a2,b2) -> fast_eq_unbound_mono a a2 && fast_eq b b2)
-			(fun() -> try_apply_params_rec uctx.apply_params_stack t.t_params tl t.t_type (fun a -> unify uctx a b))
+			(fun() -> if !DepRecord.enabled then DepRecord.record_type t.t_path "header"; try_apply_params_rec uctx.apply_params_stack t.t_params tl t.t_type (fun a -> unify uctx a b))
 			(fun l -> error (cannot_unify a b :: l))
 	| _ , TType (t,tl) ->
 		rec_stack uctx.unify_stack (a,b)
 			(fun(a2,b2) -> fast_eq a a2 && fast_eq_unbound_mono b b2)
-			(fun() -> try_apply_params_rec uctx.apply_params_stack t.t_params tl t.t_type (unify uctx a))
+			(fun() -> if !DepRecord.enabled then DepRecord.record_type t.t_path "header"; try_apply_params_rec uctx.apply_params_stack t.t_params tl t.t_type (unify uctx a))
 			(fun l -> error (cannot_unify a b :: l))
 	| TEnum (ea,tl1) , TEnum (eb,tl2) ->
 		if ea != eb then error [cannot_unify a b];
@@ -839,13 +842,13 @@ let rec unify (uctx : unification_context) a b =
 			if c == c2 then begin
 				unify_type_params uctx a b tl tl2;
 				true
-			end else (match c.cl_super with
+			end else (match (TAccess.Header.super c) with
 				| None -> false
 				| Some (cs,tls) ->
 					loop cs (List.map (apply_params c.cl_params tl) tls)
 			) || List.exists (fun (cs,tls) ->
 				loop cs (List.map (apply_params c.cl_params tl) tls)
-			) c.cl_implements
+			) (TAccess.Header.implements c)
 			|| (match c.cl_kind with
 			| KTypeParameter ttp ->
 				List.exists (fun t ->
@@ -879,7 +882,7 @@ let rec unify (uctx : unification_context) a b =
 				(* one of the constraints must unify with { } *)
 				if not (List.exists (fun t -> match follow t with TInst _ | TAnon _ -> true | _ -> false) (get_constraints ttp)) then error [cannot_unify a b]
 			| _ -> ());
-		ignore(c.cl_build());
+		ignore((TAccess.build c));
 		(try
 			PMap.iter (fun n f2 ->
 				(*
@@ -934,13 +937,13 @@ let rec unify (uctx : unification_context) a b =
 				) f2.cf_overloads;
 				(* we mark the field as :?used because it might be used through the structure *)
 				if not (has_class_field_flag f1 CfStructurallyUsed) then begin
-					add_class_field_flag f1 CfStructurallyUsed;
+					TypingLock.protect_leaf (fun () -> add_class_field_flag f1 CfStructurallyUsed);
 					match f2.cf_kind with
 					| Var vk ->
 						let check name =
 							try
 								let _,_,cf = raw_class_field make_type c tl name in
-								add_class_field_flag cf CfStructurallyUsed
+								TypingLock.protect_leaf (fun () -> add_class_field_flag cf CfStructurallyUsed)
 							with Not_found ->
 								()
 						in
@@ -1094,8 +1097,8 @@ and unify_anons uctx a b a1 a2 =
 					false
 			)
 		| ClassStatics c1,_ ->
-			unify_fields c1.cl_statics (fun f1 ->
-				add_class_field_flag f1 CfStructurallyUsed
+			unify_fields (TAccess.Members.statics c1) (fun f1 ->
+				TypingLock.protect_leaf (fun () -> add_class_field_flag f1 CfStructurallyUsed)
 			) (fun _ -> false)
 		| _ ->
 			unify_fields a1.a_fields (fun _ -> ()) (fun _ -> false)
@@ -1329,8 +1332,8 @@ module UnifyMinT = struct
 				List.iter (fun (ic, ip) ->
 					let t = apply_params cl.cl_params params (TInst (ic,ip)) in
 					loop t
-				) cl.cl_implements;
-				(match cl.cl_super with None -> () | Some (csup, pl) ->
+				) (TAccess.Header.implements cl);
+				(match (TAccess.Header.super cl) with None -> () | Some (csup, pl) ->
 					let t = apply_params cl.cl_params params (TInst (csup,pl)) in
 					loop t);
 				tl := t :: !tl;

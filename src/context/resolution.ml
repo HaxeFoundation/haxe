@@ -72,6 +72,10 @@ class resolution_list (id : string list) = object(self)
 	val mutable resolved_lazies = true
 	val mutable cached_type_imports = true
 	val mutable type_import_cache = StringMap.empty
+	(* the resolution of a module can be used by several domains typing in
+	   parallel: the lazy entries and the cache are computed by one of them *)
+	val lock = ReentrantLock.create ()
+	val mutable resolving_lazies = false
 
 	method add (res : resolution) =
 		l <- res :: l;
@@ -102,9 +106,16 @@ class resolution_list (id : string list) = object(self)
 			| [] ->
 				List.rev acc
 		in
-		if not resolved_lazies then begin
-			resolved_lazies <- true;
-			l <- loop [] l;
+		if not resolved_lazies || resolving_lazies then begin
+			let resolve () =
+				(* a resolution started by the current domain is not started again *)
+				if not resolved_lazies && not resolving_lazies then begin
+					resolving_lazies <- true;
+					resolved_lazies <- true;
+					Std.finally (fun () -> resolving_lazies <- false) (fun () -> l <- loop [] l) ()
+				end
+			in
+			if !TypingLock.active then ReentrantLock.protect lock resolve else resolve ()
 		end
 
 	method resolve' (i : string) : resolution =
@@ -114,9 +125,9 @@ class resolution_list (id : string list) = object(self)
 			| res :: l ->
 				begin match res.r_kind with
 				| RClassStatics c ->
-					ignore(c.cl_build());
+					ignore((TAccess.build c));
 					begin try
-						let cf = PMap.find i c.cl_statics in
+						let cf = TAccess.Members.find_static c i in
 						begin match as_importable_static c cf res.r_pos with
 						| None ->
 							loop l
@@ -128,7 +139,7 @@ class resolution_list (id : string list) = object(self)
 					end
 				| REnumStatics en ->
 					begin try
-						let ef = PMap.find i en.e_constrs in
+						let ef = PMap.find i (TAccess.Members.enum_constructors en) in
 						if not (has_meta Meta.NoImportGlobal ef.ef_meta) then
 							enum_constructor_resolution en ef None res.r_pos
 						else
@@ -205,9 +216,14 @@ class resolution_list (id : string list) = object(self)
 				()
 		in
 		if not cached_type_imports then begin
-			cached_type_imports <- true;
-			type_import_cache <- StringMap.empty;
-			loop l
+			let cache () =
+				if not cached_type_imports then begin
+					type_import_cache <- StringMap.empty;
+					loop l;
+					cached_type_imports <- true
+				end
+			in
+			if !TypingLock.active then ReentrantLock.protect lock cache else cache ()
 		end;
 
 	method find_type_import alias =
@@ -235,7 +251,7 @@ class resolution_list (id : string list) = object(self)
 					| _ ->
 						acc
 					end
-				) acc c.cl_ordered_statics
+				) acc (TAccess.Members.ordered_statics c)
 			| _ ->
 				acc
 		) PMap.empty l in

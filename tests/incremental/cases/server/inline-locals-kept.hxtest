@@ -1,0 +1,52 @@
+# The body kept for inlining keeps the locals it was typed with: the filters
+# rename those of the generated body and change the type of the captured ones,
+# which a body inlining it again must not see.
+@targets interp js
+
+=== initial
+@expect-output 3 1
+--- Main.hx
+class Main {
+	static function main() {
+		trace(User.f() + " " + B.other());
+	}
+}
+--- User.hx
+class User {
+	public static function f() return B.f(C.make(1));
+}
+--- B.hx
+class B {
+	public static inline function f(m:C.Mode):Int return C.get(m) + 1;
+	public static function other() return 1;
+}
+--- C.hx
+enum Mode {
+	Game(v:Int);
+	Menu;
+}
+class C {
+	public static function make(v) return Game(v);
+	public static inline function get(m:Mode):Int {
+		var sys = 0;
+		var f = () -> sys = switch (m) {
+			case Game(v): v + 1;
+			case Menu: 0;
+		}
+		f();
+		return sys;
+	}
+}
+
+=== another body of the module changes
+@expect-output 3 2
+@expect-retyped B
+--- B.hx
+class B {
+	public static inline function f(m:C.Mode):Int return C.get(m) + 1;
+	public static function other() return 2;
+}
+
+=== nothing changed
+@expect-output 3 2
+@expect-retyped

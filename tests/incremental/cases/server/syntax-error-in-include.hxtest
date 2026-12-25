@@ -1,0 +1,60 @@
+# A syntax error found while checking a module loaded by an initialization macro
+# (A reads Z) is reported as the first compilation reports it.
+@targets interp js
+@args --macro include("pack")
+
+=== initial
+@expect-output 1
+--- Main.hx
+class Main {
+	static function main() trace(1);
+}
+--- pack/A.hx
+package pack;
+class A {
+	public static function g() return Z.f();
+}
+--- pack/Z.hx
+package pack;
+class Z {
+	public static function f() return 1;
+}
+
+--- pack/B.hx
+package pack;
+class B {
+	public static function h() return A.g();
+}
+
+=== error in a body
+@expect-error Unknown identifier
+--- pack/B.hx
+package pack;
+class B {
+	public static function h() return A.g() + foo;
+}
+
+=== undone
+@expect-output 1
+--- pack/B.hx
+package pack;
+class B {
+	public static function h() return A.g();
+}
+
+=== syntax error
+@expect-error Expected }
+--- pack/Z.hx
+package pack;
+class Z {
+	public static function f() return 1;
+	foo
+}
+
+=== fixed
+@expect-output 1
+--- pack/Z.hx
+package pack;
+class Z {
+	public static function f() return 2;
+}

@@ -100,7 +100,7 @@ let report_not_exhaustive v_lookup e_subject unmatched =
 							| None -> false
 							end
 						| _ -> false
-					) c.cl_ordered_statics in
+					) (TAccess.Members.ordered_statics c) in
 					cf.cf_name
 				| _ ->
 					Constructor.to_string con

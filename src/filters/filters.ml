@@ -236,7 +236,17 @@ let destruction (com : Common.context) scom ectx detail_times rename_locals_conf
 				| "no" -> DceNo
 				| _ -> failwith ("Unknown DCE mode " ^ dce_mode)
 			in
-			let is_std_file file = SourceScope.matcher com.class_paths file SourceScope.Std in
+			(* the scope is the one of the directory: looked up once for its files *)
+			let std_dirs = Hashtbl.create 0 in
+			let is_std_file file =
+				let dir = Filename.dirname file in
+				try
+					Hashtbl.find std_dirs dir
+				with Not_found ->
+					let b = SourceScope.matcher com.class_paths file SourceScope.Std in
+					Hashtbl.add std_dirs dir b;
+					b
+			in
 			let mscom = Option.map of_com (com.get_macros()) in
 			let main = com.main.main_expr in
 			let types = Dce.run pool scom mscom main dce_mode is_std_file all_types in
@@ -272,7 +282,7 @@ let destruction (com : Common.context) scom ectx detail_times rename_locals_conf
 		)
 	);
 
-	com.callbacks#run com.error_ext com.callbacks#get_after_filters;
+	com.callbacks#run (Common.error_ext com) com.callbacks#get_after_filters;
 	Common.enter_stage com CFilteringDone
 
 let update_cache_dependencies ~close_monomorphs scom t =
@@ -488,11 +498,13 @@ let run com ectx before_destruction =
 					| None -> ()
 				end;
 				(* Save cf_expr_unoptimized early: We want to inline with the original expression
-				   on the next compilation. *)
+				   on the next compilation. The filters change the variables of the other one. *)
 				if not cached then begin
 					let field cf = match cf.cf_expr,cf.cf_expr_unoptimized with
 						| Some e,None when might_need_cf_unoptimized cls cf ->
-							cf.cf_expr_unoptimized <- Some e
+							cf.cf_expr_unoptimized <- Some (Texpr.duplicate_tvars e_identity e)
+						| Some e,Some e' when e == e' ->
+							cf.cf_expr_unoptimized <- Some (Texpr.duplicate_tvars e_identity e)
 						| _ ->
 							()
 					in
@@ -523,7 +535,7 @@ let run com ectx before_destruction =
 		run_safe_filters ectx com scom all_types_array new_types_array rename_locals_config
 	);
 	with_timer com.timer_ctx detail_times "callbacks" None (fun () ->
-		com.callbacks#run com.error_ext com.callbacks#get_before_save;
+		com.callbacks#run (Common.error_ext com) com.callbacks#get_before_save;
 	);
 	Common.enter_stage com CSaveStart;
 	with_timer com.timer_ctx detail_times "save state" None (fun () ->
@@ -536,7 +548,7 @@ let run com ectx before_destruction =
 	);
 	Common.enter_stage com CSaveDone;
 	with_timer com.timer_ctx detail_times "callbacks" None (fun () ->
-		com.callbacks#run com.error_ext com.callbacks#get_after_save;
+		com.callbacks#run (Common.error_ext com) com.callbacks#get_after_save;
 	);
 	before_destruction();
 	(* Sort again: cached types hold the expressions saved above, new types held unfiltered ones during the first sort. *)

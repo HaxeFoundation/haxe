@@ -114,7 +114,7 @@ class Printer {
 			case CRegexp(s, opt): '~/$s/$opt';
 		}
 
-	public function printTypeParam(param:TypeParam)
+	public function printTypeParam(param:TypeParam):String
 		return switch (param) {
 			case TPType(ct): printComplexType(ct);
 			case TPExpr(e): printExpr(e);
@@ -126,7 +126,7 @@ class Printer {
 			+ (tp.sub != null ? '.${tp.sub}' : "")
 			+ (tp.params == null ? "" : tp.params.length > 0 ? "<" + tp.params.map(printTypeParam).join(", ") + ">" : "");
 
-	public function printComplexType(ct:ComplexType) {
+	public function printComplexType(ct:ComplexType):String {
 		if( loop > 30 ) return "...";
 		loop++;
 		var str = switch (ct) {
@@ -178,7 +178,7 @@ class Printer {
 			case AEnum: "enum";
 		}
 
-	public function printField(field:Field) {
+	public function printField(field:Field):String {
 		inline function orderAccess(access:Array<Access>) {
 			// final should always be printed last
 			// (does not modify input array)

@@ -195,7 +195,7 @@ let get_this ctx p =
 		mk (TConst TThis) ctx.c.tthis p
 
 let get_stored_typed_expr ctx id =
-	let e = ctx.com.part_scope.stored_typed_exprs#find id in
+	let e = TypingLock.protect_leaf (fun () -> ctx.com.part_scope.stored_typed_exprs#find id) in
 	Texpr.duplicate_tvars (fun e -> get_this ctx e.epos) e
 
 let type_stored_expr ctx e1 =
@@ -397,7 +397,7 @@ let get_abstract_froms ctx a pl =
 				acc)
 		| _ ->
 			acc
-	) l a.a_from_field
+	) l (TAccess.Members.abstract a).a_from_field
 
 let safe_nav_branch ctx sn f_then =
 	(* generate null-check branching for the safe navigation chain *)

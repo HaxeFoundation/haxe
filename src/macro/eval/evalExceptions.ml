@@ -229,9 +229,12 @@ let catch_exceptions ctx ?(final=(fun() -> ())) f p =
 			)
 		end
 	| MacroApi.Abort ->
+		eval.env <- env;
 		final();
 		None
 	| exc ->
+		(* a macro stopped to run again (see [Claims.Rerun]) *)
+		eval.env <- env;
 		reset_ctx();
 		final();
 		raise exc

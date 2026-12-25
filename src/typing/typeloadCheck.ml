@@ -33,7 +33,14 @@ open CompletionResultKind
 open Common
 open Error
 
-exception Build_canceled of build_state
+(* The members of [csup] are needed while they are being built: every such
+   cycle is an error. [reason] says what
+   needs them. *)
+let build_cycle_error_reason reason csup p =
+	Query.cycle_error (Query.Members csup.cl_path) (Printf.sprintf "%s %s, which is being built" reason (s_type_path csup.cl_path)) p
+
+let build_cycle_error c csup p =
+	build_cycle_error_reason (s_type_path c.cl_path ^ " needs") csup p
 
 let is_generic_parameter ctx c =
 	(* first check field parameters, then class parameters *)
@@ -254,12 +261,12 @@ let check_call_super com rctx e =
 			| [(EConst (Ident "false"), _)] -> false
 			| _ -> true)
 		with Not_found ->
-			match c.cl_super with
+			match (TAccess.Header.super c) with
 			| None ->
 				false
 			| Some (csup, _) ->
 				try
-					let cf = PMap.find name csup.cl_fields in
+					let cf = TAccess.Members.find_field csup name in
 					is_active csup cf
 				with Not_found ->
 					false
@@ -268,7 +275,7 @@ let check_call_super com rctx e =
 		display_error com ("Missing call to super." ^ name ^ "()") rctx.cf_new.cf_name_pos
 
 let check_overriding ctx c f =
-	match c.cl_super with
+	match (TAccess.Header.super c) with
 	| None ->
 		if has_class_field_flag f CfOverride then
 			display_error ctx.com ("Field " ^ f.cf_name ^ " is declared 'override' but doesn't override any field") f.cf_pos;
@@ -307,10 +314,10 @@ let check_overriding ctx c f =
 
 let class_field_no_interf c i =
 	try
-		let f = PMap.find i c.cl_fields in
+		let f = TAccess.Members.find_field c i in
 		(fun t -> t),f.cf_type , f
 	with Not_found ->
-		match c.cl_super with
+		match (TAccess.Header.super c) with
 		| None ->
 			raise Not_found
 		| Some (c,tl) ->
@@ -366,7 +373,7 @@ let check_global_metadata ctx meta f_add mpath tpath so =
 		let add = ((field_mode && to_fields) || (not field_mode && to_types)) && (match_path recursive sl1 sl2) in
 		if add then f_add m
 	) ctx.com.global_metadata;
-	if ctx.m.is_display_file then delay ctx.g PCheckConstraint (fun () -> DisplayEmitter.check_display_metadata ctx meta)
+	if ctx.m.is_display_file then schedule ctx.g StageConstraints (fun () -> DisplayEmitter.check_display_metadata ctx meta)
 
 module Inheritance = struct
 	let is_basic_class_path path = match path with
@@ -389,7 +396,7 @@ module Inheritance = struct
 		let uctx = default_unification_context () in
 		List.iter (fun (i2,p2) ->
 			check_interface com g missing c i2 (List.map (apply_params intf.cl_params params) p2)
-		) intf.cl_implements;
+		) (TAccess.Header.implements intf);
 		let p = c.cl_name_pos in
 		let check_field f =
 			let t = (apply_params intf.cl_params params f.cf_type) in
@@ -397,7 +404,7 @@ module Inheritance = struct
 			let make_implicit_field () =
 				let cf = {f with cf_overloads = []; cf_type = apply_params intf.cl_params params f.cf_type} in
 				begin try
-					let cf' = PMap.find cf.cf_name c.cl_fields in
+					let cf' = PMap.find cf.cf_name (TAccess.Members.fields c) in
 					com.overload_cache#remove (c.cl_path,f.cf_name);
 					cf'.cf_overloads <- cf :: cf'.cf_overloads
 				with Not_found ->
@@ -419,7 +426,7 @@ module Inheritance = struct
 					else
 						t2, f2
 				in
-				delay g PForce (fun () ->
+				add_program_check g (fun () ->
 					ignore(follow f2.cf_type); (* force evaluation *)
 					let p = f2.cf_name_pos in
 					let mkind = function
@@ -472,7 +479,7 @@ module Inheritance = struct
 			if has_class_field_flag cf CfOverload then
 				List.iter check_field (List.rev cf.cf_overloads)
 		in
-		PMap.iter check_field intf.cl_fields
+		PMap.iter check_field (TAccess.Members.fields intf)
 
 	let check_interfaces ctx c =
 		match c.cl_path with
@@ -491,14 +498,14 @@ module Inheritance = struct
 				let cm = DiagnosticsPrinter.make_missing_fields_message diag in
 				CompilerMessage.add_module_diagnostic ctx.com c.cl_module cm
 			end
-		) c.cl_implements
+		) (TAccess.Header.implements c)
 
 	let check_abstract_class ctx c csup params =
 		let missing = ref [] in
 		let map = apply_params csup.cl_params params in
 		let check_abstract_class_field cf1 t1 =
 			try
-				let cf2 = PMap.find cf1.cf_name c.cl_fields in
+				let cf2 = PMap.find cf1.cf_name (TAccess.Members.fields c) in
 				if not (List.exists (fun cf2 ->
 					Overloads.same_overload_args t1 cf2.cf_type cf1 cf2
 				) (cf2 :: cf2.cf_overloads)) then
@@ -543,7 +550,6 @@ module Inheritance = struct
 
 	let set_heritance ctx c herits p =
 		let is_lib = Meta.has Meta.LibType c.cl_meta in
-		let old_meta = c.cl_meta in
 		let process_meta csup =
 			List.iter (fun m ->
 				match m with
@@ -553,14 +559,10 @@ module Inheritance = struct
 			if has_class_flag csup CFinal && not (((has_class_flag csup CExtern) && Meta.has Meta.Hack c.cl_meta) || (match c.cl_kind with KTypeParameter _ -> true | _ -> false)) then
 				raise_typing_error ("Cannot extend a final " ^ if (has_class_flag c CInterface) then "interface" else "class") p;
 		in
-		let check_cancel_build csup =
-			match csup.cl_build() with
+		let check_cancel_build csup p =
+			match (TAccess.build csup) with
 			| Built -> ()
-			| state ->
-				(* for macros reason, our super class is not yet built - see #2177 *)
-				(* let's reset our build and delay it until we are done *)
-				c.cl_meta <- old_meta;
-				raise (Build_canceled state)
+			| _ -> build_cycle_error c csup p
 		in
 		let has_interf = ref false in
 		let herits = ExtList.List.filter_map (function
@@ -571,26 +573,26 @@ module Inheritance = struct
 		(* Pass 1: Check and set relations *)
 		let check_herit t is_extends p =
 			let rec check_interfaces_or_delay () =
-				match c.cl_build() with
+				match (TAccess.build c) with
 				| BuildMacro pending ->
 					(* Ok listen... we're still building this class, which means we can't check its interfaces yet. However,
 					   we do want to check them at SOME point. So we use this pending list which was maybe designed for this
 					   purpose. However, we STILL have to delay the check because at the time pending is handled, the class
 					   is not built yet. See issue #10847. *)
-					pending := (fun () -> delay ctx.g PConnectField check_interfaces_or_delay) :: !pending
+					pending := (fun () -> schedule ctx.g StageMembers check_interfaces_or_delay) :: !pending
 				| _ when ctx.com.display.dms_full_typing ->
 					check_interfaces ctx c
 				| _ ->
 					()
 			in
 			if is_extends then begin
-				if c.cl_super <> None then raise_typing_error "Cannot extend several classes" p;
+				if (TAccess.Header.super c) <> None then raise_typing_error "Cannot extend several classes" p;
 				let csup,params = check_extends ctx c t p in
 				if (has_class_flag c CInterface) then begin
 					if not (has_class_flag csup CInterface) then raise_typing_error (Printf.sprintf "Cannot extend by using a class (%s extends %s)" (s_type_path c.cl_path) (s_type_path csup.cl_path)) p;
-					c.cl_implements <- (csup,params) :: c.cl_implements;
+					c.cl_implements <- (csup,params) :: (TAccess.Header.implements c);
 					if not !has_interf then begin
-						if not is_lib then delay ctx.g PConnectField check_interfaces_or_delay;
+						if not is_lib then schedule ctx.g StageMembers check_interfaces_or_delay;
 						has_interf := true;
 					end
 				end else begin
@@ -598,7 +600,7 @@ module Inheritance = struct
 					c.cl_super <- Some (csup,params)
 				end;
 				(fun () ->
-					check_cancel_build csup;
+					check_cancel_build csup p;
 					process_meta csup;
 				)
 			end else begin match follow t with
@@ -610,13 +612,13 @@ module Inheritance = struct
 					if extends intf c then raise_typing_error "Recursive class" p;
 					if (has_class_flag c CInterface) then raise_typing_error "Interfaces cannot implement another interface (use extends instead)" p;
 					if not (has_class_flag intf CInterface) then raise_typing_error "You can only implement an interface" p;
-					c.cl_implements <- (intf, params) :: c.cl_implements;
+					c.cl_implements <- (intf, params) :: (TAccess.Header.implements c);
 					if not !has_interf && not is_lib && not (Meta.has (Meta.Custom "$do_not_check_interf") c.cl_meta) then begin
-						delay ctx.g PConnectField check_interfaces_or_delay;
+						schedule ctx.g StageMembers check_interfaces_or_delay;
 						has_interf := true;
 					end;
 					(fun () ->
-						check_cancel_build intf;
+						check_cancel_build intf p;
 						process_meta intf;
 					)
 				| TDynamic t ->
@@ -666,8 +668,8 @@ let check_final_vars ctx e =
 				DynArray.add ordered_fields (c,cf)
 			| _ ->
 				()
-		) c.cl_ordered_fields;
-		match c.cl_super with
+		) (TAccess.Members.ordered_fields c);
+		match (TAccess.Header.super c) with
 		| Some(c,_) when has_class_flag c CAbstract && not (has_constructor c) ->
 			loop c
 		| _ ->

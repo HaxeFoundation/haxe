@@ -64,8 +64,35 @@ let actually_check_display_field ctx c cff p =
 	let fctx = TypeloadFields.create_field_context ctx cctx cff true display_modifier in
 	let cf = TypeloadFields.create_class_field cctx cff in
 	TypeloadFields.init_field (ctx,cctx,fctx) cff cf;
-	flush_pass ctx.g PTypeField ("check_display_field",(fst c.cl_path @ [snd c.cl_path;fst cff.cff_name]));
-	ignore(follow cf.cf_type)
+	run_stages ctx.g StageBodies ("check_display_field",(fst c.cl_path @ [snd c.cl_path;fst cff.cff_name]));
+	force_field_body cf
+
+let actually_check_display_field ctx c cff p =
+	let restore = match c.cl_kind with
+		| KAbstractImpl a ->
+			let from_field = a.a_from_field and to_field = a.a_to_field and array = a.a_array in
+			let read = a.a_read and write = a.a_write and call = a.a_call in
+			let ops = a.a_ops and unops = a.a_unops in
+			(fun () ->
+				a.a_from_field <- from_field; a.a_to_field <- to_field; a.a_array <- array;
+				a.a_read <- read; a.a_write <- write; a.a_call <- call;
+				a.a_ops <- ops; a.a_unops <- unops)
+		| _ ->
+			(fun () -> ())
+	in
+	let init = c.cl_init in
+	let init_expr = Option.map (fun cf -> cf.cf_expr) init in
+	let m = c.cl_module in
+	let types = m.m_types in
+	let restore () =
+		restore ();
+		m.m_types <- types;
+		c.cl_init <- init;
+		match init,init_expr with
+		| Some cf,Some e -> cf.cf_expr <- e
+		| _ -> ()
+	in
+	Std.finally restore (actually_check_display_field ctx c cff) p
 
 let check_display_field ctx sc c cf =
 	let cff = find_field_by_position sc cf.cf_name_pos in
@@ -85,7 +112,7 @@ let check_display_class ctx decls c =
 	| KAbstractImpl a ->
 		let sa = find_abstract_by_position decls c.cl_name_pos in
 		let check_field = check_field sa in
-		List.iter check_field c.cl_ordered_statics;
+		List.iter check_field (TAccess.Members.ordered_statics c);
 	| _ ->
 		let sc = find_class_by_position decls c.cl_name_pos in
 		ignore(Typeload.type_type_params ctx TPHType c.cl_path sc.d_params);
@@ -96,9 +123,13 @@ let check_display_class ctx decls c =
 				()
 		) sc.d_flags;
 		let check_field = check_field sc in
-		List.iter check_field c.cl_ordered_statics;
-		List.iter check_field c.cl_ordered_fields;
-		Option.may check_field c.cl_constructor
+		List.iter check_field (TAccess.Members.ordered_statics c);
+		List.iter check_field (TAccess.Members.ordered_fields c);
+		Option.may check_field (TAccess.Members.constructor c);
+		List.iter (fun cff ->
+			if fst cff.cff_name = "__init__" && display_position#enclosed_in cff.cff_pos then
+				actually_check_display_field ctx c cff cff.cff_pos
+		) sc.d_data
 
 let check_display_enum ctx decls en =
 	let se = find_enum_by_position decls en.e_name_pos in
@@ -108,7 +139,7 @@ let check_display_enum ctx decls en =
 			let sef = find_enum_field_by_position se ef.ef_name_pos in
 			ignore(TypeloadModule.TypeLevel.load_enum_field ctx en (TEnum (en,extract_param_types en.e_params)) (ref false) (ref 0) sef)
 		end
-	) en.e_constrs
+	) (TAccess.Members.enum_constructors en)
 
 let check_display_typedef ctx decls td =
 	let st = find_typedef_by_position decls td.t_name_pos in
@@ -133,7 +164,7 @@ let check_display_module_fields ctx decls m =
 				actually_check_display_field ctx c (TypeloadModule.field_of_static_definition cff cf.cf_pos) cf.cf_pos;
 			end;
 			DisplayEmitter.check_display_metadata ctx cf.cf_meta
-		) c.cl_ordered_statics
+		) (TAccess.Members.ordered_statics c)
 	) m.m_statics
 
 let check_display_module ctx decls m =
@@ -174,18 +205,23 @@ let check_display_file ctx cs =
 			let m = try
 				ctx.com.module_lut#find path
 			with Not_found ->
-				begin match !TypeloadCacheHook.type_module_hook ctx.com (delay ctx.g) path null_pos with
-				| NoModule | BadModule _ | BadBinaryModule _ -> raise Not_found
-				| BinaryModule mc ->
-					let api = (new TypeloadModule.hxb_reader_api_typeload ctx.com ctx.g TypeloadModule.load_module' p :> HxbReaderApi.hxb_reader_api) in
-					let reader = new HxbReader.hxb_reader path ctx.com.hxb_reader_stats (if Common.defined ctx.com Define.HxbTimes then Some ctx.com.timer_ctx else None) in
-					let m = reader#read_chunks api mc.mc_chunks in
-					m
+				begin match !TypeloadCacheHook.type_module_hook ctx.com (schedule ctx.g) path null_pos with
+				| NoModule | BadModule _ -> raise Not_found
 				| GoodModule m ->
 					m
 				end
 			in
-			check_display_module ctx cfile.c_decls m
+			let decls = match ctx.com.display.dms_kind,cfile.c_decls with
+				| DMSignature,(_,pdecl) :: _ ->
+					let rfile = ClassPaths.create_resolved_file pdecl.pfile ctx.com.empty_class_path in
+					begin match TypeloadParse.parse_file ctx.com rfile null_pos with
+						| ParseSuccess((_,decls),_) -> decls
+						| ParseError _ -> cfile.c_decls
+					end
+				| _ ->
+					cfile.c_decls
+			in
+			check_display_module ctx decls m
 		with Not_found ->
 			()
 		end

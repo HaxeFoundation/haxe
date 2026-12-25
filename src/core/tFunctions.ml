@@ -134,7 +134,7 @@ let mk_typedef m path pos name_pos t =
 
 let class_module_type c =
 	let path = ([],"Class<" ^ (s_type_path c.cl_path) ^ ">") in
-	let t = mk_anon ~fields:c.cl_statics (ref (ClassStatics c)) in
+	let t = mk_anon ~fields:(TAccess.Members.statics c) (ref (ClassStatics c)) in
 	{ (mk_typedef c.cl_module path c.cl_pos null_pos t) with t_private = true}
 
 let mk_class m path pos name_pos =
@@ -161,7 +161,9 @@ let mk_class m path pos name_pos =
 		cl_array_access = None;
 		cl_constructor = None;
 		cl_init = None;
-		cl_build = (fun() -> Built);
+		cl_build = TAccess.built;
+		cl_build_header = TAccess.header_done;
+		cl_header_meta = None;
 		cl_restore = (fun() -> ());
 		cl_descendants = [];
 	} in
@@ -184,10 +186,11 @@ let module_extra file sign time kind added policy =
 		m_digest = None;
 		m_processed = 0;
 		m_deps = PMap.empty;
-		m_display_deps = None;
 		m_kind = kind;
 		m_cache_bound_objects = DynArray.create ();
 		m_features = Hashtbl.create 0;
+		m_complete = TAccess.module_complete;
+		m_ready = Atomic.make false;
 		m_check_policy = policy;
 	}
 
@@ -220,11 +223,11 @@ let mk_field name ?(public = true) ?(static = false) t p name_pos = {
 let find_field c name kind =
 	match kind with
 	| CfrConstructor ->
-		begin match c.cl_constructor with Some cf -> cf | None -> raise Not_found end
+		begin match (TAccess.Members.constructor c) with Some cf -> cf | None -> raise Not_found end
 	| CfrStatic ->
-		PMap.find name c.cl_statics
+		TAccess.Members.find_static c name
 	| CfrMember ->
-		PMap.find name c.cl_fields
+		TAccess.Members.find_field c name
 	| CfrInit ->
 		begin match c.cl_init with Some cf -> cf | None -> raise Not_found end
 
@@ -317,6 +320,10 @@ let add_dependency ?(skip_postprocess=false) m mdep = function
 	| origin ->
 		if m != null_module && mdep != null_module && (m.m_path != mdep.m_path || m.m_extra.m_sign != mdep.m_extra.m_sign) then begin
 			Mutex.protect add_dependency_mutex (fun () ->
+				let origin = match PMap.find mdep.m_id m.m_extra.m_deps with
+					| {md_origin = MDepFromMacroMeta} -> MDepFromMacroMeta
+					| _ | exception Not_found -> origin
+				in
 				m.m_extra.m_deps <- PMap.add mdep.m_id (create_dependency mdep origin) m.m_extra.m_deps;
 				(* In case the module is cached, we'll have to run post-processing on it again (issue #10635) *)
 				if not skip_postprocess then m.m_extra.m_processed <- 0
@@ -337,32 +344,172 @@ let t_path t = (t_infos t).mt_path
 let t_name t = snd (t_path t)
 
 let rec extends c csup =
-	if c == csup || List.exists (fun (i,_) -> extends i csup) c.cl_implements then
+	if c == csup || List.exists (fun (i,_) -> extends i csup) (TAccess.Header.implements c) then
 		true
-	else match c.cl_super with
+	else match (TAccess.Header.super c) with
 		| None -> false
 		| Some (c,_) -> extends c csup
 
 (* The @:using classes of a type: its own, then those of its super class and
    interfaces. *)
 let rec type_usings mt =
+	TAccess.force_usings (t_infos mt);
 	let own = (t_infos mt).mt_using in
 	match mt with
 	| TClassDecl c ->
 		let inherited (c,_) = type_usings (TClassDecl c) in
-		own @ (match c.cl_super with Some csup -> inherited csup | None -> []) @ List.concat_map inherited c.cl_implements
+		own @ (match (TAccess.Header.super c) with Some csup -> inherited csup | None -> []) @ List.concat_map inherited (TAccess.Header.implements c)
 	| _ ->
 		own
 
 let add_descendant c descendant =
-	c.cl_descendants <- descendant :: c.cl_descendants
+	TypingLock.protect_leaf (fun () -> c.cl_descendants <- descendant :: c.cl_descendants)
 
-let lazy_force_hook : ((unit -> t) -> t) ref = ref (fun f -> f())
+(* Wraps the forcing of a lazy type, for the dynamic extent of a computation
+   of the current domain (see [Common.activate_message_capture]). *)
+let lazy_force_hook : ((unit -> t) -> t) DomainLocal.t = DomainLocal.make (fun () -> (fun f -> f()))
+
+(* Called when the placeholder type of a lazy being computed is read
+   (instrumentation of order-dependent typing, see WTypingOrder). *)
+let lazy_processing_read_hook : (tlazy ref -> unit) ref = ref (fun _ -> ())
+
+(* Whether nothing is left to infer in [t]. *)
+let rec is_full_type t =
+	match t with
+	| TFun (args,ret) -> is_full_type ret && List.for_all (fun (_,_,t) -> is_full_type t) args
+	| TMono r -> (match r.tm_type with None -> false | Some t -> is_full_type t)
+	| TAbstract(_,tl) | TInst(_,tl) | TEnum(_,tl) | TType(_,tl) -> List.for_all is_full_type tl
+	| TLazy _ | TDynamic _ | TAnon _ -> true
+
+(* The lazy types being forced, with the domain forcing them. *)
+let forcing_lazies : (tlazy ref * Domain.id) list ref = ref []
+
+let lazy_owner f =
+	let rec loop = function
+		| [] -> None
+		| (f',d) :: l -> if f' == f then Some d else loop l
+	in
+	loop !forcing_lazies
+
+(* Forces a lazy type without claiming it: for a lazy that only the current
+   domain can force (a field body it claimed). *)
+let force_lazy_unlocked f =
+	match !f with
+	| LAvailable t | LProcessing t -> t
+	| LWait g -> (DomainLocal.get lazy_force_hook) g
+
+(* The forcing of a lazy type while typing on several domains: the domain that
+   claims it forces it, the others wait for it. *)
+let rec lazy_type_parallel f =
+	let me = Domain.self () in
+	let claim = Mutex.protect Claims.mutex (fun () ->
+		match lazy_owner f, !f with
+		| _, LAvailable t ->
+			`Done t
+		| Some d, LProcessing t when d <> me ->
+			`Wait (d,t)
+		| Some d, LWait _ when d <> me ->
+			(* the owner has not started it yet *)
+			`Wait (d,t_dynamic)
+		| _, LProcessing t ->
+			`Processing t
+		| _, LWait g ->
+			forcing_lazies := (f,me) :: !forcing_lazies;
+			`Force g
+	) in
+	match claim with
+	| `Done t ->
+		t
+	| `Processing t ->
+		!lazy_processing_read_hook f;
+		t
+	| `Force g ->
+		let finish () = Mutex.protect Claims.mutex (fun () ->
+			forcing_lazies := List.filter (fun (f',_) -> f' != f) !forcing_lazies;
+			Condition.broadcast Claims.done_
+		) in
+		Std.finally finish (DomainLocal.get lazy_force_hook) g
+	| `Wait (owner,t) ->
+		let waited = TypingLock.without (fun () -> Mutex.protect Claims.mutex (fun () ->
+			(* going on reads the type as it is: the final one once it is fully
+			   determined, as on one domain *)
+			let safe () = match !f with LProcessing t -> is_full_type t | _ -> false in
+			Claims.wait ~safe ~owner (fun () -> lazy_owner f = None)
+		)) in
+		if waited then lazy_type_parallel f else t
 
 let lazy_type f =
 	match !f with
-	| LAvailable t | LProcessing t -> t
-	| LWait f -> !lazy_force_hook f
+	| LAvailable t -> t
+	| _ when !TypingLock.active -> lazy_type_parallel f
+	| LProcessing t -> !lazy_processing_read_hook f; t
+	| LWait g -> (DomainLocal.get lazy_force_hook) g
+
+(* Fields whose type is known from their declaration and whose body is not
+   typed yet, with the function typing it. Their [cf_type] is the declared type
+   itself, so that reading it never depends on whether the body was typed. *)
+module PendingBodies = Hashtbl.Make(struct
+	type t = tclass_field
+	let equal = (==)
+	let hash cf = Hashtbl.hash (cf.cf_name,cf.cf_pos.pmin)
+end)
+
+(* The bodies of fields not typed yet: pending, or being typed by a domain.
+   Changed under [Claims.mutex]. *)
+type pending_body =
+	| BodyPending of (unit -> unit)
+	| BodyTyping of Domain.id
+
+let pending_bodies : pending_body PendingBodies.t = PendingBodies.create 0
+
+let set_pending_body cf f =
+	Mutex.protect Claims.mutex (fun () -> PendingBodies.replace pending_bodies cf (BodyPending f))
+
+(* The typing of the body of [cf] starts, whatever demanded it. *)
+let body_started cf =
+	Mutex.protect Claims.mutex (fun () ->
+		match PendingBodies.find_opt pending_bodies cf with
+		| Some (BodyPending _) -> PendingBodies.replace pending_bodies cf (BodyTyping (Domain.self ()))
+		| _ -> ()
+	)
+
+(* The typing of the body of [cf] by the current domain ended. *)
+let body_done cf =
+	Mutex.protect Claims.mutex (fun () ->
+		match PendingBodies.find_opt pending_bodies cf with
+		| Some (BodyTyping d) when d = Domain.self () ->
+			PendingBodies.remove pending_bodies cf;
+			Condition.broadcast Claims.done_
+		| _ -> ()
+	)
+
+(* Types the body of field [cf] if it is still pending, or waits for the domain
+   typing it. *)
+let force_field_body cf =
+	let claim = Mutex.protect Claims.mutex (fun () ->
+		match PendingBodies.find_opt pending_bodies cf with
+		| Some (BodyPending f) ->
+			PendingBodies.replace pending_bodies cf (BodyTyping (Domain.self ()));
+			`Type f
+		| Some (BodyTyping d) when d <> Domain.self () ->
+			`Wait d
+		| _ ->
+			`None
+	) in
+	match claim with
+	| `Type f ->
+		f ()
+	| `Wait owner ->
+		Claims.wait_unlocked ~owner (fun () -> not (PendingBodies.mem pending_bodies cf))
+	| `None ->
+		match cf.cf_type with
+		| TLazy r ->
+			begin match !r with
+			| LWait _ | LProcessing _ -> ignore(lazy_type r)
+			| LAvailable _ -> ()
+			end
+		| _ ->
+			()
 
 let lazy_available t = LAvailable t
 let lazy_processing t = LProcessing t
@@ -572,6 +719,8 @@ let apply_params ?stack cparams params t =
 	loop t
 
 let apply_typedef td tl =
+	(* the target of a typedef is in its header *)
+	if !DepRecord.enabled then DepRecord.record_type td.t_path "header";
 	apply_params td.t_params tl td.t_type
 
 let monomorphs eparams t =
@@ -872,13 +1021,13 @@ let field_type f =
 let rec raw_class_field build_type c tl i =
 	let apply = apply_params c.cl_params tl in
 	try
-		let f = PMap.find i c.cl_fields in
+		let f = TAccess.Members.find_field c i in
 		Some (c,tl), build_type f , f
-	with Not_found -> try (match c.cl_constructor with
+	with Not_found -> try (match TAccess.Members.constructor c with
 		| Some ctor when i = "new" -> Some (c,tl), build_type ctor,ctor
 		| _ -> raise Not_found)
 	with Not_found -> try
-		match c.cl_super with
+		match TAccess.Header.super c with
 		| None ->
 			raise Not_found
 		| Some (c,tl) ->
@@ -924,7 +1073,7 @@ let rec raw_class_field build_type c tl i =
 					with
 						Not_found -> loop l
 			in
-			loop c.cl_implements
+			loop (TAccess.Header.implements c)
 
 let class_field = raw_class_field field_type
 
@@ -936,14 +1085,14 @@ let quick_field t n =
 	| TAnon a ->
 		(match !(a.a_status) with
 		| EnumStatics e ->
-			let ef = PMap.find n e.e_constrs in
+			let ef = PMap.find n (TAccess.Members.enum_constructors e) in
 			FEnum(e,ef)
 		| ClassStatics c ->
-			FStatic (c,PMap.find n c.cl_statics)
+			FStatic (c,TAccess.Members.find_static c n)
 		| AbstractStatics a ->
 			begin match a.a_impl with
 				| Some c ->
-					let cf = PMap.find n c.cl_statics in
+					let cf = TAccess.Members.find_static c n in
 					FStatic(c,cf) (* is that right? *)
 				| _ ->
 					raise Not_found
@@ -962,13 +1111,13 @@ let quick_field_dynamic t s =
 	with Not_found -> FDynamic s
 
 let rec get_constructor_class c tl =
-	match c.cl_constructor, c.cl_super with
+	match (TAccess.Members.constructor c), (TAccess.Header.super c) with
 	| Some cf, _ -> (cf,c,tl)
 	| None, None -> raise Not_found
 	| None, Some (csup,tlsup) -> get_constructor_class csup (List.map (apply_params c.cl_params tl) tlsup)
 
 let rec get_constructor c =
-	match c.cl_constructor, c.cl_super with
+	match (TAccess.Members.constructor c), (TAccess.Header.super c) with
 	| Some c, _ -> c
 	| None, None -> raise Not_found
 	| None, Some (csup,_) -> get_constructor csup

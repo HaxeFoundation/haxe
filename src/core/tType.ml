@@ -30,6 +30,10 @@ type module_check_policy =
 	| NoFileSystemCheck
 	| CheckFileModificationTime
 	| CheckFileContentModification
+	(* a macro expanded in the module called Context.markVolatile: its result
+	   is not a function of what it read, the module is typed again on every
+	   compilation *)
+	| VolatileMacro
 
 type module_tainting_reason =
 	| CheckDisplayFile
@@ -41,10 +45,13 @@ type module_tainting_reason =
 
 type module_skip_reason =
 	| DependencyDirty of path * module_skip_reason
+	| DependencyNotCached of path
 	| Tainted of module_tainting_reason
 	| FileChanged of string
 	| Shadowed of string
 	| LibraryChanged
+	(* what a computation of the module read changed *)
+	| ReadChanged of string
 
 type module_cache_state =
 	| MSGood
@@ -311,6 +318,13 @@ and tclass = {
 	mutable cl_init : tclass_field option;
 
 	mutable cl_build : unit -> build_state;
+	(* Computes the header of the class (super class, interfaces, declared
+	   metadata) without building it. *)
+	mutable cl_build_header : unit -> unit;
+	(* The declared metadata, as set by [cl_build_header]: without the metadata
+	   added by the class's build macros. [None] if the class has no header
+	   computation, in which case [cl_meta] is its declared metadata. *)
+	mutable cl_header_meta : metadata option;
 	(*
 		These are classes which directly extend or directly implement this class.
 		Populated automatically in post-processing step (Filters.run)
@@ -419,6 +433,8 @@ and module_dep_origin =
 	| MDepFromMacroInclude
 	(* Modules created via Compiler.defineType or Compiler.defineModule will be added as dependency to their "parent" module with this origin. *)
 	| MDepFromMacroDefine
+	(* A macro running for the dependency changed the metadata of a type of the module. *)
+	| MDepFromMacroMeta
 
 and module_dep = {
 	md_sign : Digest.t;
@@ -439,10 +455,15 @@ and module_def_extra = {
 	mutable m_checked : int;
 	mutable m_processed : int;
 	mutable m_deps : (int,module_dep) PMap.t;
-	mutable m_display_deps : (int,module_dep) PMap.t option;
 	mutable m_kind : module_kind;
 	mutable m_cache_bound_objects : cache_bound_object DynArray.t;
 	mutable m_features : (string,bool) Hashtbl.t;
+	(* completes the types of the module: reads the rest of a module read from a
+	   .hxb file *)
+	mutable m_complete : unit -> unit;
+	(* the module and its types are created: domains typing bodies in parallel can
+	   use it without the typing lock *)
+	m_ready : bool Atomic.t;
 }
 
 and class_field_ref_kind =
@@ -534,10 +555,11 @@ type flag_tclass_field =
 	| CfAbstractConstructor
 	| CfNoExpr (* Marker for abstract fields which have no expression *)
 	| CfStructurallyUsed (* Set by the typer when the field unifies with a structure *)
+	| CfInheritedConstructor (* A constructor generated to call the super class's one (see TypeloadFunction.add_constructor). *)
 
 (* Order has to match declaration for printing*)
 let flag_tclass_field_names = [
-	"CfPublic";"CfStatic";"CfExtern";"CfFinal";"CfModifiesThis";"CfOverride";"CfAbstract";"CfOverload";"CfImpl";"CfEnum";"CfGeneric";"CfDefault";"CfPostProcessed";"CfUsed";"CfMaybeUsed";"CfNoLookup";"CfAbstractConstructor";"CfNoExpr";"CfStructurallyUsed"
+	"CfPublic";"CfStatic";"CfExtern";"CfFinal";"CfModifiesThis";"CfOverride";"CfAbstract";"CfOverload";"CfImpl";"CfEnum";"CfGeneric";"CfDefault";"CfPostProcessed";"CfUsed";"CfMaybeUsed";"CfNoLookup";"CfAbstractConstructor";"CfNoExpr";"CfStructurallyUsed";"CfInheritedConstructor"
 ]
 
 type flag_tenum =

@@ -1,0 +1,15 @@
+# Whole-program APIs are only allowed in program() stages.
+=== initial
+@expect-error getAllModuleTypes
+--- Main.hx
+class Main {
+	static function main() {
+		trace(Macro.count());
+	}
+}
+--- Macro.hx
+class Macro {
+	public static macro function count() {
+		return macro $v{haxe.macro.Context.getAllModuleTypes().length};
+	}
+}

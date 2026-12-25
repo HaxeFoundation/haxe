@@ -1,0 +1,37 @@
+# The accessor of a property can be inherited: the class declaring the property
+# checks its type, and depends on it.
+@targets interp js
+
+=== initial
+@expect-output 1
+--- Main.hx
+class Main {
+	static function main() {
+		trace(new Child().x);
+	}
+}
+--- Child.hx
+class Child extends Parent {
+	public var x(get, never):Int;
+}
+--- Parent.hx
+class Parent {
+	public function new() {}
+	function get_x():Int return 1;
+}
+
+=== the type of the accessor changes
+@expect-error String should be Int
+--- Parent.hx
+class Parent {
+	public function new() {}
+	function get_x():String return "a";
+}
+
+=== and back
+@expect-output 2
+--- Parent.hx
+class Parent {
+	public function new() {}
+	function get_x():Int return 2;
+}

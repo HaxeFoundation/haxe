@@ -643,6 +643,7 @@ module Printer = struct
 		| MDepFromMacro -> "MDepFromMacro"
 		| MDepFromMacroInclude -> "MDepFromMacroInclude"
 		| MDepFromMacroDefine -> "MDepFromMacroDefine"
+		| MDepFromMacroMeta -> "MDepFromMacroMeta"
 
 	let s_module_tainting_reason = function
 		| CheckDisplayFile -> "check_display_file"
@@ -669,10 +670,12 @@ module Printer = struct
 					Hashtbl.replace seen path ();
 					loop false reason
 				end
+			| DependencyNotCached path -> Buffer.add_string buf ("DependencyNotCached " ^ (s_type_path path))
 			| Tainted cause -> Buffer.add_string buf ("Tainted " ^ (s_module_tainting_reason cause))
 			| FileChanged file -> Buffer.add_string buf ("FileChanged " ^ file)
 			| Shadowed file -> Buffer.add_string buf ("Shadowed " ^ file)
 			| LibraryChanged -> Buffer.add_string buf "LibraryChanged"
+			| ReadChanged node -> Buffer.add_string buf ("ReadChanged " ^ node)
 		in
 		loop true reason;
 		Buffer.contents buf

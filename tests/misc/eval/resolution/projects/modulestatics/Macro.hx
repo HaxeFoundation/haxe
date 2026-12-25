@@ -1,7 +1,8 @@
 import haxe.macro.Expr;
 
-final calls = [];
-final builds = [];
+// read by other expansions: macro statics are reset for every expansion
+@:persistent final calls:Array<String> = [];
+@:persistent final builds:Array<String> = [];
 
 macro function getCalls() {
 	return macro $v{calls};
@@ -27,12 +28,12 @@ function UpperCase() {
 	c("UpperCase");
 }
 
-function build() {
+function build():Array<Field> {
 	b("build");
 	return [];
 }
 
-function Build() {
+function Build():Array<Field> {
 	b("Build");
 	return [];
 }
@@ -46,12 +47,12 @@ class Macro {
 		c("Macro.UpperCase");
 	}
 
-	static function build() {
+	static function build():Array<Field> {
 		b("Macro.build");
 		return [];
 	}
 
-	static function Build() {
+	static function Build():Array<Field> {
 		b("Macro.Build");
 		return [];
 	}

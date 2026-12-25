@@ -95,7 +95,7 @@ class UnchangedContent extends TestCase {
 		vfs.touch("src/Dep.hx");
 		vfs.touch("src");
 		runHaxeJson(args, DisplayMethods.Hover, {file: new FsPath("src/Main.hx"), offset: main.indexOf("value")});
-		var skipped = hasSkipping("Main", "DependencyDirty Dep - Shadowed");
+		var skipped = hasSkipping("Dep", "Shadowed");
 		runHaxeJson(args, ServerMethods.Configure, {noModuleChecks: false});
 		Assert.isTrue(skipped);
 	}

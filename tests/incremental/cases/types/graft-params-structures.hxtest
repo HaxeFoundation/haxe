@@ -1,6 +1,5 @@
 # Type parameters and typedef structures of a module whose implementation
-# changes: their objects are kept by grafting (phase 2, active with the
-# in-memory cache), so modules using them keep valid references. Run with
+# changes: their objects are kept by grafting, so modules using them keep valid references. Run with
 # `--args "-D incremental-retype-changed-only"` to check it without retyping
 # the modules that use them.
 @args -D incremental-check-refs

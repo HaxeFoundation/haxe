@@ -180,6 +180,7 @@ let emit_object_declaration proto fa =
 		vobject {
 			ofields = a;
 			oproto = OProto proto;
+			omark = 0;
 		}
 	)
 
@@ -464,7 +465,7 @@ let emit_vector_length_read exec p = fun env -> vint (Array.length (as_vector p 
 let emit_bytes_length_read exec p = fun env -> vint (Bytes.length (as_bytes p (exec env)))
 
 let emit_proto_field_read proto i = fun env ->
-	proto.pfields.(i)
+	get_static proto i
 
 let emit_instance_field_read exec p i = fun env -> match exec env with
 	| VInstance vi -> vi.ifields.(i)
@@ -490,7 +491,7 @@ let anon_field_read proto i name p v = match vresolve v with
 	| VObject o ->
 		begin match o.oproto with
 		| OProto proto' when proto' == proto ->
-			o.ofields.(i)
+			object_field_at o i
 		| _ ->
 			object_field o name
 		end
@@ -574,12 +575,13 @@ let emit_capture_write slot exec = fun env ->
 
 let emit_proto_field_write proto i exec2 = fun env ->
 	let v = exec2 env in
-	proto.pfields.(i) <- v;
+	set_static proto i v;
 	v
 
 let emit_instance_field_write exec1 p i exec2 = fun env -> match exec1 env with
 	| VInstance vi ->
 		let v = exec2 env in
+		instance_barrier vi;
 		vi.ifields.(i) <- v;
 		v
 	| v -> unexpected_value_p v "instance" p
@@ -587,6 +589,7 @@ let emit_instance_field_write exec1 p i exec2 = fun env -> match exec1 env with
 let emit_local_instance_field_write slot p i exec2 = fun env -> match env.env_locals.(slot) with
 	| VInstance vi ->
 		let v = exec2 env in
+		instance_barrier vi;
 		vi.ifields.(i) <- v;
 		v
 	| v -> unexpected_value_p v "instance" p
@@ -596,6 +599,7 @@ let emit_anon_field_write exec1 p proto i name exec2 = fun env ->
 	let v2 = exec2 env in
 	begin match vresolve v1 with
 		| VObject o ->
+			object_barrier o;
 			begin match o.oproto with
 			| OProto proto' when proto' == proto ->
 				o.ofields.(i) <- v2;
@@ -666,10 +670,10 @@ let emit_capture_read_write slot exec fop prefix = fun env ->
 	if prefix then v else v1
 
 let proto_field_read_write proto i exec2 fop prefix env =
-	let vf = proto.pfields.(i) in
+	let vf = get_static proto i in
 	let v2 = exec2 env in
 	let v = fop vf v2 in
-	proto.pfields.(i) <- v;
+	set_static proto i v;
 	if prefix then v else vf
 
 let emit_proto_field_read_write proto i exec2 fop prefix = fun env ->
@@ -679,6 +683,7 @@ let instance_field_read_write vi i exec2 fop prefix env =
 	let vf = vi.ifields.(i) in
 	let v2 = exec2 env in
 	let v = fop vf v2 in
+	instance_barrier vi;
 	vi.ifields.(i) <- v;
 	if prefix then v else vf
 
@@ -700,6 +705,7 @@ let emit_field_read_write exec1 p1 name exec2 fop prefix = fun env ->
 		instance_field_read_write vi i exec2 fop prefix env
 	| VPrototype proto ->
 		let i = get_proto_field_index proto name in
+		if is_shared_static proto i then shared_static_write proto i;
 		proto_field_read_write proto i exec2 fop prefix env
 	| _ ->
 		let vf = field v1 name in
@@ -730,11 +736,11 @@ let emit_vector_read_write exec1 p1 exec2 p2 exec3 fop prefix = fun env ->
 
 (* Ops *)
 
-let emit_eq_null exec = fun env -> match exec env with
+let emit_eq_null exec = fun env -> match vresolve (exec env) with
 	| VNull -> VTrue
 	| _ -> VFalse
 
-let emit_not_eq_null exec = fun env -> match exec env with
+let emit_not_eq_null exec = fun env -> match vresolve (exec env) with
 	| VNull -> VFalse
 	| _ -> VTrue
 

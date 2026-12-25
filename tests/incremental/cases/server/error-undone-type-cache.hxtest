@@ -1,0 +1,55 @@
+# The build of a class gives a value to a TypeCache, which the build of its
+# subclass reads. A failed compilation types both again: the next one keeps the
+# previous version of the parent, with the value it had.
+=== initial
+@expect-output Child of Base
+--- Main.hx
+class Main {
+	static function main() {
+		trace(Child.info());
+	}
+}
+--- Base.hx
+@:autoBuild(Macro.build())
+@:build(Macro.build())
+class Base {
+	public function child():Child return null;
+}
+--- Child.hx
+class Child extends Base {
+	static function value():Int return 1;
+}
+--- Macro.hx
+import haxe.macro.Context;
+class Macro {
+	static var names = new haxe.macro.TypeCache<String>();
+	public static function build():Array<haxe.macro.Expr.Field> {
+		var c = Context.getLocalClass().get();
+		var name = c.name;
+		if (c.superClass != null) {
+			var parent = names.tryGet(TInst(c.superClass.t, []));
+			if (parent == null) Context.error("No value for the parent", c.pos);
+			name += " of " + parent;
+		}
+		names.setCurrent(name);
+		var fields = Context.getBuildFields();
+		return fields.concat((macro class {
+			public static function info() return $v{name};
+		}).fields);
+	}
+}
+
+=== an error in the subclass
+@expect-error String should be Int
+--- Child.hx
+class Child extends Base {
+	static function value():Int return "1";
+}
+
+=== the error is undone
+@expect-output Child of Base
+@expect-retyped Child
+--- Child.hx
+class Child extends Base {
+	static function value():Int return 1;
+}

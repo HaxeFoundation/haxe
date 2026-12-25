@@ -101,11 +101,11 @@ let create com api is_macro args =
 		is_macro = is_macro;
 		debug = debug;
 		detail_times = detail_times;
-		curapi = api;
+		curapi_default = api;
+		curapi_generation = new_curapi_generation ();
 		builtins = builtins;
 		type_cache = IntMap.empty;
 		overrides = Hashtbl.create 0;
-		had_error = false;
 		args;
 		(* prototypes *)
 		string_prototype = fake_proto fake_proto_cache key_String;
@@ -123,6 +123,7 @@ let create com api is_macro args =
 		toplevel = 	vobject {
 			ofields = [||];
 			oproto = OProto (fake_proto fake_proto_cache key_eval_toplevel);
+			omark = 0;
 		};
 		eval = Thread_local_storage.create ();
 		evals = evals;
@@ -158,7 +159,7 @@ let create com api is_macro args =
 						Error.recurse_error (fun depth err ->
 							messages := (Message.make_message is_macro (Error.error_msg err.err_message) err.err_pos depth MKError) :: !messages;
 						) err;
-						MessageReporting.format_messages ((get_ctx()).curapi.MacroApi.get_com()).Common.defines !messages
+						MessageReporting.format_messages ((EvalContext.curapi (get_ctx())).MacroApi.get_com()).Common.defines !messages
 				| _ -> Printexc.to_string ex
 			in
 			Printf.eprintf "%s\n" msg;
@@ -172,28 +173,23 @@ let create com api is_macro args =
 (* API for macroContext.ml *)
 
 let call_path ctx path f vl api =
-	if ctx.had_error then
-		None
-	else begin
-		let old = ctx.curapi in
-		ctx.curapi <- api;
-		let path = match List.rev path with
-			| [] -> die "" __LOC__
-			| name :: path -> List.rev path,name
-		in
-		catch_exceptions ctx ~final:(fun () -> ctx.curapi <- old) (fun () ->
-			let vtype = get_static_prototype_as_value ctx (path_hash path) api.pos in
-			let vfield = field vtype (hash f) in
-			let p = api.pos in
-			let info = create_env_info true p.pfile (ctx.file_keys#get p.pfile) (EKMacro (path_hash path, hash f)) (IntHashtbl.create 0) 0 0 in
-			let env = push_environment ctx info in
-			env.env_leave_pmin <- p.pmin;
-			env.env_leave_pmax <- p.pmax;
-			let v = call_value_on vtype vfield vl in
-			pop_environment ctx env;
-			v
-		) api.pos
-	end
+	let restore_api = push_curapi ctx api in
+	let path = match List.rev path with
+		| [] -> die "" __LOC__
+		| name :: path -> List.rev path,name
+	in
+	catch_exceptions ctx ~final:restore_api (fun () -> (if ctx.is_macro then with_expansion else (fun f -> f ())) @@ fun () ->
+		let vtype = get_static_prototype_as_value ctx (path_hash path) api.pos in
+		let vfield = field vtype (hash f) in
+		let p = api.pos in
+		let info = create_env_info true p.pfile (ctx.file_keys#get p.pfile) (EKMacro (path_hash path, hash f)) (IntHashtbl.create 0) 0 0 in
+		let env = push_environment ctx info in
+		env.env_leave_pmin <- p.pmin;
+		env.env_leave_pmax <- p.pmax;
+		let v = call_value_on vtype vfield vl in
+		pop_environment ctx env;
+		v
+	) api.pos
 
 let value_signature v =
 	let buf = Buffer.create 0 in
@@ -387,28 +383,85 @@ let value_signature v =
 	loop v;
 	Digest.string (Buffer.contents buf)
 
-let prepare_callback = EvalMisc.prepare_callback
+(* What a callback binds to the current module (a resource...) belongs to the
+   module that registered it. *)
+let prepare_callback v n =
+	let ctx = get_ctx() in
+	let f = EvalMisc.prepare_callback v n in
+	let m = (curapi ctx).MacroApi.current_module () in
+	(fun args ->
+		let restore_api = push_curapi ctx { (curapi ctx) with MacroApi.current_module = (fun () -> m) } in
+		Fun.protect ~finally:restore_api (fun () -> f args))
 
 let init ctx = ()
 
+(* The functions of the macro API that a macro running without the claim of
+   the macros can call: they read the compilation, or type, which takes the
+   claim itself when it runs other macros. The others read or change what the
+   macros share (messages, defined types and modules, metadata, defines,
+   resources, callbacks, the output...): the macro takes the claim first (see
+   [Claims.speculating]). *)
+let speculative_api = [
+	"contains_display_position"; "current_pos"; "get_macro_stack"; "class_path"; "resolve_path";
+	"defined"; "defined_value"; "get_defines"; "get_type"; "get_module"; "do_parse"; "make_expr";
+	"signature"; "to_complex_type"; "unify"; "typeof"; "type_expr"; "resolve_type";
+	"resolve_complex_type"; "s_type"; "s_expr"; "format_string"; "get_pos_infos";
+	"make_position"; "get_local_module"; "get_local_type"; "get_expected_type";
+	"get_call_arguments"; "get_local_method"; "get_local_using"; "get_local_imports";
+	"local_vars"; "follow_with_abstracts"; "follow"; "build_type"; "make_monomorph";
+	"get_typed_expr"; "register_module_dependency"; "get_display_pos"; "get_display_mode";
+	"get_configuration"; "get_module_types"; "type_to_module_type"; "module_type_to_type";
+	"apply_params"; "position_to_range"; "position_to_zero_range"; "map_anon_ref";
+	"init_macros_done"; "get_output"; "get_main_expr"; "with_imports"; "with_options";
+	"get_build_fields";
+]
+
+(* The functions of the API that read nothing of the compilation (their
+   arguments, the position of the running expansion, a flag), or only read it
+   as the domains typing bodies do without the typing lock (parsing, following
+   and printing types, the defines, the typing state of the expansion's own
+   context): they run without the typing lock. They are called very often
+   (SpaceCraft: 150000 calls), and taking the lock for each made the macros,
+   which are the critical path of typing, wait for the domains typing bodies. *)
+let lock_free_api = [
+	"init_macros_done"; "make_expr"; "current_pos"; "get_pos_infos"; "make_position";
+	"do_parse"; "signature"; "to_complex_type"; "s_type"; "s_expr"; "follow"; "follow_with_abstracts";
+	"defined"; "defined_value"; "get_local_type"; "get_local_module"; "get_local_method";
+	"get_expected_type"; "get_call_arguments"; "get_local_using"; "get_local_imports"; "local_vars";
+]
+
+(* The functions of the API run under the typing lock: a speculating macro
+   runs without it (see [MacroContext.do_call_macro]). *)
+let shared_state_api n v =
+	match v with
+	| VFunction (f,static) when List.mem n lock_free_api ->
+		(* what the call runs is not the code of the macro (see [Claims.api_depth]) *)
+		VFunction ((fun vl -> Claims.in_api (fun () -> f vl)),static)
+	| VFunction (f,static) ->
+		let site = "api " ^ n in
+		let locked vl = Claims.in_api (fun () -> TypingLock.protect ~site (fun () -> f vl)) in
+		(* a speculating macro whose reads were invalidated does nothing more
+		   (see [Claims.Invalidated]) *)
+		if List.mem n speculative_api then VFunction ((fun vl -> Claims.check_valid (); locked vl),static)
+		else VFunction ((fun vl -> !on_shared_state (fun () -> site); locked vl),static)
+	| _ -> v
+
 let setup get_api =
-	let api = get_api (fun() -> (get_ctx()).curapi.get_com()) (fun() -> (get_ctx()).curapi) in
+	on_shared_state := (fun reason -> Claims.end_speculation ~reason ());
+	let api = get_api (fun() -> (EvalContext.curapi (get_ctx())).get_com()) (fun() -> (EvalContext.curapi (get_ctx()))) in
 	List.iter (fun (n,v) ->
-		Hashtbl.replace GlobalState.macro_lib n v
+		Hashtbl.replace GlobalState.macro_lib n (shared_state_api n v)
 	) api
 
 let do_reuse ctx api args =
-	ctx.curapi <- api;
+	EvalContext.set_curapi ctx api;
 	ctx.args <- args;
-	ctx.had_error <- false;
-	ctx.static_prototypes#reset
-
-let set_error ctx b =
-	(* TODO: Have to reset this somewhere if running compilation server. But where... *)
-	ctx.had_error <- b
+	(* the base of the static variables (see [EvalValue.base_mode]) *)
+	with_base_mode (fun () -> ctx.static_prototypes#reset);
+	if ctx.is_macro then reseal_statics ctx.static_prototypes#iter
 
 let add_types ctx types ready =
-	if not ctx.had_error then ignore(catch_exceptions ctx (fun () -> ignore(add_types ctx types ready)) null_pos)
+	ignore(catch_exceptions ctx (fun () -> ignore(add_types ctx types ready)) null_pos)
 
 let make_runtime_error msg pos =
 	let vi = encode_instance key_haxe_macro_Error in
@@ -455,7 +508,7 @@ let compiler_error (err : Error.error) =
 
 let rec value_to_expr v p =
 	let path i =
-		let mt = IntMap.find i (get_ctx()).type_cache in
+		let mt,_ = IntMap.find i (get_ctx()).type_cache in
 		let make_path t =
 			let rec loop = function
 				| [] -> die "" __LOC__
@@ -538,7 +591,7 @@ let value_string = value_string
 
 let exc_string = exc_string
 
-let eval_expr ctx e = if ctx.had_error then None else eval_expr ctx EKEntrypoint e
+let eval_expr ctx e = eval_expr ctx EKEntrypoint e
 
 let handle_decoding_error f v t =
 	let line = ref 1 in
@@ -653,4 +706,43 @@ let get_api_call_pos () =
 	{ pfile = rev_hash env.env_info.pfile; pmin = env.env_leave_pmin; pmax = env.env_leave_pmax }
 
 let get_current_com () =
-	(get_ctx()).curapi.MacroApi.get_com()
+	(curapi (get_ctx())).MacroApi.get_com()
+
+(* Gives the current thread the evaluation state of the macro interpreter, when
+   a macro is called from a domain typing bodies in parallel. *)
+(* the storage of the main thread, for the evaluation state of a domain *)
+let main_storage ctx =
+	try Some (ThreadSafeHashtbl.find ctx.evals 0).eval_storage with Not_found -> None
+
+let () = EvalContext.create_thread_eval := (fun ctx ->
+	EvalThread.create_eval ?main:(main_storage ctx) (EvalThread.create_thread_info ctx.next_thread_id (Thread (Thread.self())))
+)
+
+(* Freezes the @:persistent static variables of the macros (see
+   [EvalValue.freeze_persistent]), while no macro runs. *)
+let freeze_persistent () =
+	if !GlobalState.initialized then begin
+		let ctx = get_ctx () in
+		if ctx.is_macro then freeze_persistent ctx.static_prototypes#iter
+	end
+
+(* The initialization macros of the compilation start ([b] false) or are done:
+   the base of the static variables of the macros changes no more, but in the
+   variables of the prototypes loaded later (see [EvalValue.initialize_statics]). *)
+let set_init_phase_done b =
+	EvalValue.init_phase_done := b;
+	if b && !GlobalState.initialized then begin
+		let ctx = get_ctx () in
+		if ctx.is_macro then reseal_statics ctx.static_prototypes#iter
+	end
+
+let ensure_thread_eval () =
+	if !GlobalState.initialized then begin
+		let ctx = get_ctx() in
+		match Thread_local_storage.get_opt ctx.eval with
+		| Some _ ->
+			()
+		| None ->
+			let thread = EvalThread.create_thread_info ctx.next_thread_id (Thread (Thread.self())) in
+			Thread_local_storage.set ctx.eval (EvalThread.create_eval ?main:(main_storage ctx) thread)
+	end

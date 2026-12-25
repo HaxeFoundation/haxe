@@ -385,7 +385,7 @@ let rec load_params ctx info params p =
 			let t = apply_params info.build_params params t in
 			maybe_build_instance ctx t ParamNormal p;
 		in
-		delay ctx.g PCheckConstraint (fun () ->
+		add_program_constraint ctx.g (fun () ->
 			DynArray.iter (fun (t,c,p) ->
 				check_param_constraints ctx t map c p
 			) checks
@@ -620,7 +620,7 @@ and load_complex_type' ctx allow_display mode (t,p) =
 		| None ->
 			()
 		| Some cf ->
-			delay ctx.g PBuildClass (fun () -> DisplayEmitter.display_field ctx (AnonymousStructure a) CFSMember cf cf.cf_name_pos);
+			schedule ctx.g StageTypes (fun () -> DisplayEmitter.display_field ctx (AnonymousStructure a) CFSMember cf cf.cf_name_pos);
 		end;
 		TAnon a
 	| CTFunction (args,r) ->
@@ -641,7 +641,7 @@ and load_complex_type ctx allow_display mode (t,pn) =
 		if Diagnostics.error_in_diagnostics_run ctx.com err.err_pos then begin
 			begin match err.err_message with
 			| Module_not_found ([],name) ->
-				delay ctx.g PForce (fun () -> DisplayToplevel.handle_unresolved_identifier ctx name err.err_pos true)
+				schedule ctx.g StageChecks (fun () -> DisplayToplevel.handle_unresolved_identifier ctx name err.err_pos true)
 			| _ ->
 				display_error_ext ctx.com err
 			end;
@@ -741,12 +741,15 @@ let rec type_type_param ctx host path tp =
 		DisplayEmitter.display_type ctx ttp.ttp_type (pos tp.tp_name);
 	ttp
 
-and type_type_params ctx host path tpl =
+(* [graft], if given, receives each new type parameter with its index and returns the
+   object to use (see graft.ml). *)
+and type_type_params ?graft ctx host path tpl =
 	let names = ref [] in
-	let param_pairs = List.map (fun tp ->
+	let param_pairs = List.mapi (fun i tp ->
 		if List.exists (fun name -> name = fst tp.tp_name) !names then display_error ctx.com ("Duplicate type parameter name: " ^ fst tp.tp_name) (pos tp.tp_name);
 		names := (fst tp.tp_name) :: !names;
-		tp,type_type_param ctx host path tp
+		let ttp = type_type_param ctx host path tp in
+		tp,(match graft with Some f -> f i ttp | None -> ttp)
 	) tpl in
 	let params = List.map snd param_pairs in
 	let ctx = TyperManager.clone_for_type_params ctx (params @ ctx.type_params) in
@@ -790,14 +793,14 @@ and type_type_params ctx host path tpl =
 					| TInst (c2,_) when ttp.ttp_class == c2 ->
 						raise_typing_error "Recursive constraint parameter is not allowed" (pos th)
 					| TInst ({ cl_kind = KTypeParameter ttp },_) ->
-						delay ctx.g PConnectField (fun () -> List.iter loop (get_constraints ttp))
+						schedule ctx.g StageMembers (fun () -> List.iter loop (get_constraints ttp))
 					| _ ->
 						()
 				in
 				List.iter loop constr;
 				constr
 			) in
-			delay ctx.g PConnectField (fun () -> ignore (AtomicLazy.force constraints));
+			schedule ctx.g StageMembers (fun () -> ignore (AtomicLazy.force constraints));
 			ttp.ttp_constraints <- Some constraints;
 	) param_pairs;
 	params
@@ -834,7 +837,7 @@ let load_core_class ctx c =
 		| _ -> c.cl_path
 	in
 	let t = load_type_def' ctx2 (fst c.cl_module.m_path) (snd c.cl_module.m_path) (snd tpath) null_pos in
-	flush_pass ctx2.g PFinal ("core_final",(fst c.cl_path @ [snd c.cl_path]));
+	run_stages ctx2.g StageFinal ("core_final",(fst c.cl_path @ [snd c.cl_path]));
 	match t with
 	| TClassDecl ccore | TAbstractDecl {a_impl = Some ccore} ->
 		ccore
@@ -904,9 +907,9 @@ let init_core_api ctx c =
 			if (has_class_field_flag f CfPublic) && not (Meta.has Meta.Hack f.cf_meta) && not (PMap.mem f.cf_name fcore) && not (has_class_field_flag f CfOverride) then raise_typing_error ("Public field " ^ i ^ " is not part of core type") p;
 		) fl;
 	in
-	check_fields ccore.cl_fields c.cl_fields;
-	check_fields ccore.cl_statics c.cl_statics;
-	(match ccore.cl_constructor, c.cl_constructor with
+	check_fields (TAccess.Members.fields ccore) (TAccess.Members.fields c);
+	check_fields (TAccess.Members.statics ccore) (TAccess.Members.statics c);
+	(match (TAccess.Members.constructor ccore), (TAccess.Members.constructor c) with
 	| None, None -> ()
 	| Some cf, _ when not (has_class_field_flag cf CfPublic) -> ()
 	| Some f, Some f2 -> compare_fields f f2

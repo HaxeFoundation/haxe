@@ -1,0 +1,53 @@
+# The type of an inherited constructor is the one its parent declares: reading
+# it does not type the body of the parent's constructor, which may create
+# instances of the child.
+@targets interp js hl
+
+=== initial
+@expect-output 1
+--- Main.hx
+class Main {
+	static function main() {
+		trace(new Child(1).n);
+	}
+}
+--- Child.hx
+class Child extends Parent {}
+--- Parent.hx
+class Parent {
+	public var n:Int;
+	public function new(n:Int, ?parent:Parent) {
+		this.n = n;
+		if (n > 0) this.n += Factory.create(parent).n;
+	}
+}
+--- Factory.hx
+class Factory {
+	public static function create(parent:Parent) {
+		return new Child(0, new GrandChild(0, parent));
+	}
+}
+--- GrandChild.hx
+class GrandChild extends Child {}
+
+=== the body of the parent's constructor changes
+@expect-output 2
+@expect-retyped Parent
+--- Parent.hx
+class Parent {
+	public var n:Int;
+	public function new(n:Int, ?parent:Parent) {
+		this.n = n + 1;
+		if (n > 0) this.n += Factory.create(parent).n - 1;
+	}
+}
+
+=== the declaration of the parent's constructor changes
+@expect-error Int should be String
+--- Parent.hx
+class Parent {
+	public var n:Int;
+	public function new(s:String, ?parent:Parent) {
+		this.n = s.length;
+	}
+}

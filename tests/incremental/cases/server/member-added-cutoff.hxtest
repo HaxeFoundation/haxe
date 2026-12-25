@@ -1,7 +1,7 @@
 # A field added to a class only retypes the modules that read what changed:
 # using the class as a value (Class<T>) reads its header, a field found by name
 # reads that field, a field looked up and not found reads that the class has
-# no field of that name (phase 6, finer dependencies).
+# no field of that name.
 === initial
 @expect-output 1 2 3
 --- Main.hx

@@ -160,15 +160,19 @@ let generic_substitute_expr gctx e =
 		| _ ->
 			map_expr_type build_expr (generic_substitute_type gctx) build_var e
 		in
-		OverloadResolution.maybe_reapply_overload_call e
+		let e = OverloadResolution.maybe_reapply_overload_call e in
+		match e.eexpr with
+		| TCall({eexpr = TField(_,(FInstance(c,_,cf) | FStatic(c,cf)))} as ef,el) when needs_inline gctx.ctx (Some c) cf ->
+			make_call gctx.ctx ef el e.etype e.epos
+		| _ ->
+			e
 	in
 	build_expr e
 
 let get_short_name =
-	let i = ref (-1) in
+	let i = Atomic.make 0 in
 	(fun () ->
-		incr i;
-		Printf.sprintf "Hx___short___hx_type_%i" !i
+		Printf.sprintf "Hx___short___hx_type_%i" (Atomic.fetch_and_add i 1)
 	)
 
 let static_method_container gctx c cf p =
@@ -252,7 +256,9 @@ let clone_type_parameter gctx mg path ttp =
 	ttp.ttp_class.cl_module <- mg;
 	ttp
 
-let build_generic_class ctx c p tl =
+let rec build_generic_class ctx c p tl = TypingLock.protect ~site:"generic" (fun () -> build_generic_class' ctx c p tl)
+
+and build_generic_class' ctx c p tl =
 	let pack = fst c.cl_path in
 	let recurse = ref false in
 	let rec check_recursive t =
@@ -275,6 +281,10 @@ let build_generic_class ctx c p tl =
 	end else begin
 	let gctx = make_generic ctx c.cl_params tl (Meta.has (Meta.Custom ":debug.generic") c.cl_meta) p in
 	let name = (snd c.cl_path) ^ "_" ^ gctx.name in
+	(* the instance is not a module of the graph: a body reading it
+	   depends on its whole module, and is typed again rather than reused, so
+	   that the instance is loaded (and restored) in the compilation *)
+	if !DepRecord.enabled then DepRecord.record (s_type_path (pack,name)) "generic";
 	try
 		let t = Typeload.load_instance ctx (make_ptp (mk_type_path (pack,name)) p) ParamNormal LoadNormal in
 		match t with
@@ -293,7 +303,7 @@ let build_generic_class ctx c p tl =
 				print_endline (Printf.sprintf "[GENERIC]   %s: %s%s" name (s_type_kind t2) expr);
 			) gctx.subst
 		end;
-		ignore(c.cl_build()); (* make sure the super class is already setup *)
+		ignore((TAccess.build c)); (* make sure the super class is already setup *)
 		let mg = {
 			m_id = alloc_mid();
 			m_path = (pack,name);
@@ -335,7 +345,7 @@ let build_generic_class ctx c p tl =
 			let cf_new = {cf_old with cf_pos = cf_old.cf_pos; cf_expr_unoptimized = None} in (* copy *)
 			cf_new.cf_params <- List.map (fun (_,ttp) -> ttp) params;
 			let f () =
-				ignore(follow cf_old.cf_type);
+				force_field_body cf_old;
 				(* We update here because the follow could resolve some TLazy things that end up modifying flags, such as
 				   the inferred CfOverride from #11010. *)
 				cf_new.cf_flags <- cf_old.cf_flags;
@@ -350,8 +360,8 @@ let build_generic_class ctx c p tl =
 						update_expr e
 					| None ->
 						(* There can be cases like #11152 where cf_expr isn't ready yet. It should be safe to delay this to the end
-						   of the PTypeField pass. *)
-						delay_late ctx.g PTypeField (fun () -> match cf_old.cf_expr with
+						   of the StageBodies pass. *)
+						schedule_late ctx.g StageBodies (fun () -> match cf_old.cf_expr with
 							| Some e ->
 								update_expr e
 							| None ->
@@ -455,6 +465,8 @@ let type_generic_function ctx fa fcc with_type p =
 		| _ -> die "" __LOC__
 	in
 	let cf = fcc.fc_field in
+	(* the instance is a field of the host class, dropped when its module is typed again *)
+	if !DepRecord.enabled then DepRecord.record (s_type_path c.cl_module.m_path) "generic";
 	if cf.cf_params = [] then raise_typing_error "Function has no type parameters and cannot be generic" p;
 	begin match with_type with
 		| WithType.WithType(t,_) ->
@@ -503,7 +515,7 @@ let type_generic_function ctx fa fcc with_type p =
 			error ("Cannot specialize @:generic because the generated function name is already used: " ^ name) p *)
 	with Not_found ->
 		let finalize_field c cf2 =
-			ignore(follow cf.cf_type);
+			force_field_body cf;
 			let rec check e = match e.eexpr with
 				| TNew({cl_kind = KTypeParameter _} as c,_,_) when not (TypeloadCheck.is_generic_parameter ctx c) ->
 					display_error_ext ctx.com (make_error (Custom "Only generic type parameters can be constructed") ~sub:([
@@ -579,4 +591,4 @@ let type_generic_function ctx fa fcc with_type p =
 	dispatch#field_call fa el []
 
 ;;
-Typecore.type_generic_function_ref := type_generic_function
+Typecore.type_generic_function_ref := (fun ctx fa fcc with_type p -> TypingLock.protect ~site:"generic" (fun () -> type_generic_function ctx fa fcc with_type p))

@@ -38,9 +38,16 @@ type class_init_ctx = {
 	extends_public : bool;
 	abstract : tabstract option;
 	mutable has_display_field : bool;
-	mutable delayed_expr : (typer * tlazy ref option) list;
+	(* the fields to type, with whether their type is inferred from their body *)
+	mutable delayed_expr : (typer * tclass_field * tlazy ref option * bool) list;
 	mutable force_constructor : bool;
 	mutable uninitialized_final : tclass_field list;
+	(* the connection of the members of the class (accessor checks, statics of
+	   the class type, default constructor), run when the build of the class
+	   ends: they are part of its [members] query *)
+	connections : (unit -> unit) Queue.t;
+	(* connections run after the others *)
+	late_connections : (unit -> unit) Queue.t;
 }
 
 type field_init_ctx = {
@@ -237,14 +244,14 @@ let ensure_struct_init_constructor ctx c ast_fields p =
 			tf_expr = mk (TBlock el) ctx.t.tvoid p
 		} in
 		let e = mk (TFunction tf) (TFun(tl @ super_tl,ctx.t.tvoid)) p in
-		let cf = mk_field "new" e.etype p null_pos in
+		let cf = Graft.graft_field c EntityKey.KConstructor (mk_field "new" e.etype p null_pos) in
 		cf.cf_doc <- doc_from_string (Buffer.contents doc_buf);
 		cf.cf_expr <- Some e;
 		cf.cf_type <- e.etype;
 		cf.cf_meta <- [Meta.CompilerGenerated,[],null_pos; Meta.InheritDoc,[],null_pos];
 		cf.cf_kind <- Method MethNormal;
 		c.cl_constructor <- Some cf;
-		delay ctx.g PTypeField (fun() -> InheritDoc.build_class_field_doc ctx (Some c) cf)
+		schedule ctx.g StageSigs (fun() -> InheritDoc.build_class_field_doc ctx (Some c) cf)
 
 let transform_abstract_field com this_t a_t a f =
 	let stat = List.mem_assoc AStatic f.cff_access in
@@ -429,23 +436,31 @@ let build_module_def ctx mt meta fvars fbuild =
 			None
 	in
 	List.iter (fun f -> f()) (List.rev f_build);
-	let apply_using = function
+	let apply_using acc = function
 		| Meta.Using,el,p ->
-			List.iter (fun e ->
+			List.fold_left (fun acc e ->
 				try
 					let path = List.rev (string_pos_list_of_expr_path_raise e) in
 					let types,filter_classes = ImportHandling.handle_using ctx path (pos e) in
-					(* Delay for #10107, but use delay_late to make sure base classes run before their children do. *)
-					delay_late ctx.g PConnectField (fun () ->
-						ti.mt_using <- (filter_classes types) @ ti.mt_using
-					)
+					(fun () -> filter_classes types) :: acc
 				with Exit ->
 					raise_typing_error "dot path expected" (pos e)
-			) el;
+			) acc el
 		| _ ->
-			()
+			acc
 	in
-	List.iter apply_using ti.mt_meta;
+	(* Delayed for #10107; all the @:using of the type are resolved by the same
+	   task, in declaration order. Inherited ones are added when read (see
+	   [TFunctions.type_usings]). *)
+	begin match List.fold_left apply_using [] ti.mt_meta with
+	| [] ->
+		()
+	| pending ->
+		TAccess.set_pending_usings ti (fun () ->
+			List.iter (fun resolve -> ti.mt_using <- resolve () @ ti.mt_using) (List.rev pending)
+		);
+		schedule_late ctx.g StageMembers (fun () -> TAccess.force_usings ti)
+	end;
 	(match f_enum with None -> () | Some f -> f())
 
 let create_class_context c p =
@@ -471,8 +486,32 @@ let create_class_context c p =
 		uninitialized_final = [];
 		delayed_expr = [];
 		has_display_field = false;
+		connections = Queue.create ();
+		late_connections = Queue.create ();
 	} in
 	cctx
+
+(* Runs the connections of a class whose build ended, in the order they were
+   added, then its late connections. *)
+let run_connections cctx =
+	let rec loop () =
+		if not (Queue.is_empty cctx.connections) then begin
+			(Queue.pop cctx.connections) ();
+			loop ()
+		end else if not (Queue.is_empty cctx.late_connections) then begin
+			Queue.transfer cctx.late_connections cctx.connections;
+			loop ()
+		end
+	in
+	loop ()
+
+(* Hands the connections of a class whose build failed to the members
+   stage of [program], as they were before. *)
+let delay_connections g cctx =
+	Queue.iter (fun f -> schedule g StageMembers f) cctx.connections;
+	Queue.iter (fun f -> schedule_late g StageMembers f) cctx.late_connections;
+	Queue.clear cctx.connections;
+	Queue.clear cctx.late_connections
 
 let create_typer_context_for_class ctx cctx p =
 	incr ctx.com.request_scope.stats.s_classes_built;
@@ -656,17 +695,197 @@ let check_field_display ctx fctx c cf =
 
 module TypeBinding = struct
 
-	let bind_type ctx cctx fctx cf r p =
-		let c = cctx.tclass in
-		let rec is_full_type t =
-			match t with
-			| TFun (args,ret) -> is_full_type ret && List.for_all (fun (_,_,t) -> is_full_type t) args
-			| TMono r -> (match r.tm_type with None -> false | Some t -> is_full_type t)
-			| TAbstract _ | TInst _ | TEnum _ | TLazy _ | TDynamic _ | TAnon _ | TType _ -> true
+	(* Fields whose type is being inferred, innermost first. A field reading the
+	   placeholder type of another field of this stack is part of a cross-field
+	   inference cycle, resolved today by typing order (a cycle error in Haxe 6).
+	   A field reading its own placeholder (self recursion) is fine. *)
+	let fields_being_inferred : (tlazy ref * typer * tclass_field * bool) list DomainLocal.t = DomainLocal.make (fun () -> [])
+
+	(* Pairs already reported, for the current compilation. *)
+	let reported_cycles : (int * pos * string) list ref = ref []
+	let reported_cycles_mutex = Mutex.create ()
+
+	let () = TFunctions.lazy_processing_read_hook := (fun r ->
+		match DomainLocal.get fields_being_inferred with
+		| (r_top,ctx,cf_reader,_) :: rest when r_top != r ->
+			(* Only fields whose type is inferred from their body form an inference
+			   cycle: an annotated field's type is known from its declaration. A
+			   type already fully determined when it is read is not one either
+			   (a recursive function whose return type was set by a first `return`
+			   before the recursive call): what is bound does not change, the
+			   reader sees the final type. *)
+			let complete = match !r with LProcessing t -> is_full_type t | _ -> false in
+			begin match List.find_opt (fun (r',_,_,_) -> r' == r) rest with
+			| Some (_,_,cf_read,true) when not complete && Mutex.protect reported_cycles_mutex (fun () ->
+				let step = ctx.com.part_scope.compilation_step in
+				let key = (step,cf_reader.cf_name_pos,cf_read.cf_name) in
+				not (List.mem key !reported_cycles) && begin
+					reported_cycles := key :: List.filter (fun (step',_,_) -> step' = step) !reported_cycles;
+					true
+				end) ->
+				display_error ctx.com (Printf.sprintf "%s reads the type of %s while it is being inferred (inference cycle between fields): add a type annotation to one of them" cf_reader.cf_name cf_read.cf_name) cf_reader.cf_name_pos
+			| _ ->
+				()
+			end
+		| _ ->
+			()
+	)
+
+	(* A function body without `return <expr>` (outside nested functions) has a
+	   Void return type that can be known without typing the body (Haxe 6
+	   rule): such a function does
+	   not take part in inference cycles through its return type. *)
+	let returns_value e =
+		let rec loop e = match fst e with
+			| EReturn (Some _) -> raise Exit
+			| EFunction _ -> ()
+			| _ -> Ast.iter_expr loop e
 		in
+		try loop e; false with Exit -> true
+
+	(* An argument without type hint whose default value is a literal that
+	   determines its whole type (`""`, `0`, `1.5`, `true`, `-1`) is typed by
+	   that literal at its declaration (Haxe 6 rule). A literal that
+	   only determines part of the type (`null`, `[]`) leaves the rest to the
+	   body, so the function's type is still inferred from it. *)
+	let rec literal_type basic e = match fst e with
+		| EConst (Int (_,None) | Float (_,None) | String _ | Ident ("true" | "false") as c) ->
+			(try Some (Texpr.type_constant basic c (snd e)).etype with _ -> None)
+		| EUnop (Neg,Prefix,e) | EParenthesis e -> literal_type basic e
+		| _ -> None
+
+	(* Number of reported errors when the typing of each field of [fields_being_inferred] started. *)
+	let errors_at_start : int list DomainLocal.t = DomainLocal.make (fun () -> [])
+
+	(* The typing of a field runs as its [sig] query when its type is inferred
+	   from its body, and as its [body] query when its type is declared. *)
+	let while_inferring r ctx cf ~inferred f =
+		DomainLocal.set fields_being_inferred ((r,ctx,cf,inferred) :: DomainLocal.get fields_being_inferred);
+		DomainLocal.set errors_at_start (DomainLocal.get Common.reported_errors :: DomainLocal.get errors_at_start);
+		let path = ctx.c.curclass.cl_path in
+		let q = Query.make (if inferred then Query.Sig(path,cf.cf_name) else Query.Body(path,cf.cf_name)) in
+		(* the body is being typed, whatever demanded it *)
+		body_started cf;
+		Std.finally (fun () ->
+			DomainLocal.set fields_being_inferred (List.tl (DomainLocal.get fields_being_inferred));
+			DomainLocal.set errors_at_start (List.tl (DomainLocal.get errors_at_start));
+			body_done cf
+		) (fun () -> Query.run q (fun () ->
+			DepRecord.with_consumer ~field:cf (DepRecord.field_key ctx.c.curclass cf) (if inferred then "sig" else "body") ctx.c.curclass.cl_module (DepRecord.field_decl ctx.c.curclass cf) cf.cf_pos f
+		)) ()
+
+	(* Haxe 6 makes the field the unit of inference: a field's type must be fully
+	   known at the end of its own typing. Reports the field types that still
+	   contain an unbound monomorph at that point. *)
+	let check_resolved_field_type ctx cf =
+		let rec has_mono visited t = match t with
+			| TMono r ->
+				begin match r.tm_type with
+				| None -> true
+				| Some t -> has_mono visited t
+				end
+			| TInst(_,tl) | TEnum(_,tl) | TType(_,tl) | TAbstract(_,tl) ->
+				List.exists (has_mono visited) tl
+			| TFun(args,ret) ->
+				has_mono visited ret || List.exists (fun (_,_,t) -> has_mono visited t) args
+			| TAnon an ->
+				if List.memq an !visited then
+					false
+				else begin
+					visited := an :: !visited;
+					PMap.fold (fun cf acc -> acc || has_mono visited cf.cf_type) an.a_fields false
+				end
+			| TDynamic (Some t) ->
+				has_mono visited t
+			| TDynamic None | TLazy _ ->
+				false
+		in
+		(* a field whose typing reported an error is not reported again *)
+		let failed = match DomainLocal.get errors_at_start with
+			| n :: _ -> DomainLocal.get Common.reported_errors > n
+			| [] -> false
+		in
+		if failed then begin
+			(* The field failed: the parts of its
+			   type that its typing could not determine become Dynamic, so that the
+			   fields using it do not report cascading errors. *)
+			let rec close visited t = match t with
+				| TMono r ->
+					begin match r.tm_type with
+					| None -> Monomorph.do_bind r t_dynamic
+					| Some t -> close visited t
+					end
+				| TInst(_,tl) | TEnum(_,tl) | TType(_,tl) | TAbstract(_,tl) ->
+					List.iter (close visited) tl
+				| TFun(args,ret) ->
+					List.iter (fun (_,_,t) -> close visited t) args;
+					close visited ret
+				| TAnon an ->
+					if not (List.memq an !visited) then begin
+						visited := an :: !visited;
+						PMap.iter (fun _ cf -> close visited cf.cf_type) an.a_fields
+					end
+				| TDynamic (Some t) ->
+					close visited t
+				| TDynamic None | TLazy _ ->
+					()
+			in
+			close (ref []) cf.cf_type
+		end else begin
+			(* Haxe 6 rule: the return type of a function argument (a callback) that
+			   nothing determined, and that appears nowhere else in the signature,
+			   is Void: the method only calls it for its effect (`f()`,
+			   `onDone(result)`). *)
+			let rec count r visited t = match t with
+				| TMono r' ->
+					if r' == r then 1 else (match r'.tm_type with Some t -> count r visited t | None -> 0)
+				| TInst(_,tl) | TEnum(_,tl) | TType(_,tl) | TAbstract(_,tl) ->
+					List.fold_left (fun acc t -> acc + count r visited t) 0 tl
+				| TFun(args,ret) ->
+					List.fold_left (fun acc (_,_,t) -> acc + count r visited t) (count r visited ret) args
+				| TAnon an ->
+					if List.memq an !visited then 0 else begin
+						visited := an :: !visited;
+						PMap.fold (fun cf acc -> acc + count r visited cf.cf_type) an.a_fields 0
+					end
+				| TDynamic (Some t) ->
+					count r visited t
+				| TDynamic None | TLazy _ ->
+					0
+			in
+			let rec callback_ret t = match t with
+				| TMono { tm_type = Some t } -> callback_ret t
+				| TAbstract ({ a_path = [],"Null" },[t]) -> callback_ret t
+				| TFun (_,ret) ->
+					let rec unbound t = match t with
+						| TMono ({ tm_type = None } as r) -> Some r
+						| TMono { tm_type = Some t } -> unbound t
+						| _ -> None
+					in
+					unbound ret
+				| _ -> None
+			in
+			begin match cf.cf_kind,cf.cf_type with
+			| Method _,TFun (args,_) ->
+				List.iter (fun (_,_,t) -> match callback_ret t with
+					| Some r when count r (ref []) cf.cf_type = 1 -> Monomorph.do_bind r ctx.t.tvoid
+					| _ -> ()
+				) args
+			| _ ->
+				()
+			end;
+			if has_mono (ref []) cf.cf_type then
+				display_error ctx.com (Printf.sprintf "The type of %s is not fully inferred (%s), add a type annotation" cf.cf_name (s_type (print_context()) cf.cf_type)) cf.cf_name_pos
+		end
+
+	(* [reused] runs instead of the typing of the body when the body of the
+	   previous compilation is kept: the effects of the typing on the field
+	   that are not in the body *)
+	let bind_type ?(reused=(fun () -> ())) ctx cctx fctx cf r p =
+		let c = cctx.tclass in
 		let force_macro display =
 			(* force macro system loading of this class in order to get completion *)
-			delay ctx.g PTypeField (fun() ->
+			schedule ctx.g StageBodies (fun() ->
 				try
 					ignore(ctx.g.do_macro ctx MDisplay c.cl_path cf.cf_name [] p)
 				with
@@ -681,15 +900,36 @@ module TypeBinding = struct
 				force_macro true
 			else begin
 				cf.cf_type <- TLazy r;
-				cctx.delayed_expr <- (ctx,Some r) :: cctx.delayed_expr;
+				cctx.delayed_expr <- (ctx,cf,Some r,true) :: cctx.delayed_expr;
 			end
 		in
 		if ctx.com.display.dms_full_typing then begin
 			if fctx.is_macro && not ctx.com.is_macro_context then
 				force_macro false
 			else begin
-				cf.cf_type <- TLazy r;
-				cctx.delayed_expr <- (ctx,Some r) :: cctx.delayed_expr;
+				(* A field whose type is fully known from its declaration exposes that
+				   type: reading it does not type the body, which is typed later or by [force_field_body]. Inline and
+				   generic fields stay lazy, since reading them needs their body. *)
+				let body_needed = fctx.is_inline || fctx.is_generic in
+				(* a generic field's body is read by its instances, created by other bodies *)
+				let is_sig = fctx.is_inline || not (is_full_type cf.cf_type) in
+				if body_needed || is_sig then begin
+					cf.cf_type <- TLazy r;
+					cctx.delayed_expr <- (ctx,cf,Some r,is_sig) :: cctx.delayed_expr
+				end else match (if has_class_field_flag cf CfOverload || fctx.field_kind = CfrInit then None else !DepRecord.reuse_body c cf) with
+				| Some paths ->
+					(* the body typed by the previous compilation is still valid: the module
+					   depends on what it read *)
+					schedule ctx.g StageBodies (fun () ->
+						reused ();
+						List.iter (fun path ->
+							try add_dependency ctx.m.curmod (ctx.g.do_load_module ctx path p) MDepFromTyping with _ -> ()
+						) paths
+					)
+				| None ->
+					(* the domain typing it claimed it: no need to lock *)
+					set_pending_body cf (fun () -> ignore(force_lazy_unlocked r));
+					cctx.delayed_expr <- (ctx,cf,Some r,is_sig) :: cctx.delayed_expr
 			end
 		end else if ctx.com.display.dms_force_macro_typing && fctx.is_macro && not ctx.com.is_macro_context then
 			force_macro true
@@ -698,7 +938,7 @@ module TypeBinding = struct
 				handle_display_field()
 			end else begin
 				if not (is_full_type cf.cf_type) then begin
-					cctx.delayed_expr <- (ctx, None) :: cctx.delayed_expr;
+					cctx.delayed_expr <- (ctx, cf, None, true) :: cctx.delayed_expr;
 					cf.cf_type <- TLazy r;
 				end else if fctx.expr_presence_matters then
 					cf.cf_expr <- Some (mk (TConst TNull) t_dynamic null_pos)
@@ -782,7 +1022,9 @@ module TypeBinding = struct
 					mk_cast e cf.cf_type e.epos
 			end
 		in
-		let r = make_unforced_lazy t (fun () ->
+		let self = ref None in
+		let inferred = not (is_full_type t) in
+		let r = make_unforced_lazy t (fun () -> while_inferring (Option.get !self) ctx cf ~inferred (fun () ->
 			(* type constant init fields (issue #1956) *)
 			if not ctx.g.return_partial_type || (match fst e with EConst _ -> true | _ -> false) then begin
 				enter_field_typing_pass ctx.g ("bind_var_expression",fst ctx.c.curclass.cl_path @ [snd ctx.c.curclass.cl_path;ctx.f.curfield.cf_name]);
@@ -842,10 +1084,12 @@ module TypeBinding = struct
 				let e = check_cast e in
 				cf.cf_expr <- Some e;
 				cf.cf_type <- t;
+				check_resolved_field_type ctx cf;
 				check_field_display ctx fctx c cf;
 			end;
 			t
-		) "bind_var" in
+		)) "bind_var" in
+		self := Some r;
 		if not fctx.is_static then cctx.force_constructor <- true;
 		bind_type ctx cctx fctx cf r (snd e)
 
@@ -861,6 +1105,18 @@ module TypeBinding = struct
 	let bind_method ctx_f cctx fctx fmode cf t args ret e function_mode p =
 		let c = cctx.tclass in
 		let ctx = TyperManager.clone_for_expr ctx_f fmode function_mode in
+		(* the override check sets [CfOverride] on the implementation of an abstract method *)
+		let check_overriding ctx = match fctx.field_kind with
+			| CfrMember -> TypeloadCheck.check_overriding ctx c cf
+			| _ -> TypeloadCheck.NothingToDo
+		in
+		let check_override = function
+			| TypeloadCheck.NothingToDo -> ()
+			| TypeloadCheck.NormalOverride rctx ->
+				TypeloadCheck.check_override_field ctx cf.cf_name_pos rctx
+			| TypeloadCheck.OverloadOverride f ->
+				f ()
+		in
 		let bind () =
 			incr ctx_f.com.request_scope.stats.s_methods_typed;
 			if ctx.com.verbose then Common.log ctx.com ("Typing " ^ (if ctx.com.is_macro_context then "macro " else "") ^ s_type_path c.cl_path ^ "." ^ cf.cf_name);
@@ -872,17 +1128,8 @@ module TypeBinding = struct
 					cf.cf_type <- t
 				| _ ->
 					if Meta.has Meta.DisplayOverride cf.cf_meta then DisplayEmitter.check_field_modifiers ctx c cf fctx.override fctx.display_modifier;
-					let check_result = match fctx.field_kind with
-						| CfrMember -> TypeloadCheck.check_overriding ctx c cf
-						| _ -> NothingToDo
-					in
-					let f_check () = match check_result with
-						| NothingToDo -> ()
-						| NormalOverride rctx ->
-							TypeloadCheck.check_override_field ctx cf.cf_name_pos rctx
-						| OverloadOverride f ->
-							f ()
-					in
+					let check_result = check_overriding ctx in
+					let f_check () = check_override check_result in
 					let e = TypeloadFunction.type_function ctx args ret e fctx.is_display_field p in
 					f_check();
 					(match check_result with
@@ -903,20 +1150,27 @@ module TypeBinding = struct
 						| _ -> TClass.set_cl_init c e);
 					let e = mk (TFunction tf) t p in
 					let e = match get_coro_config ctx cf.cf_meta with
-						| Some config -> Coro.fun_to_coro (Coro.create_coro_context ctx config (CoroTypes.ClassField(c, cf, tf, p)))
+						| Some config -> TypingLock.protect ~site:"coro" (fun () -> Coro.fun_to_coro (Coro.create_coro_context ctx config (CoroTypes.ClassField(c, cf, tf, p))))
 						| None -> e
 					in
 					cf.cf_expr <- Some e;
 					cf.cf_type <- t;
+					check_resolved_field_type ctx cf;
 					check_field_display ctx fctx c cf;
 			end;
 		in
-		let maybe_bind () =
-			if not ctx.g.return_partial_type then bind ();
-			t
-		in
-		let r = make_unforced_lazy t maybe_bind "type_fun" in
-		bind_type ctx cctx fctx cf r p
+		let self = ref None in
+		(* arguments typed by a literal default value and syntactic Void return
+		   types are known from the declaration (see [setup_args_ret]) *)
+		let inferred = not (is_full_type t) in
+		let r = make_unforced_lazy t (fun () ->
+			while_inferring (Option.get !self) ctx cf ~inferred (fun () ->
+				if not ctx.g.return_partial_type then bind ();
+				t
+			)
+		) "type_fun" in
+		self := Some r;
+		bind_type ~reused:(fun () -> check_override (check_overriding ctx)) ctx cctx fctx cf r p
 end
 
 let load_variable_type_hint ctx fctx eo p = function
@@ -1023,14 +1277,14 @@ let check_abstract (ctx,cctx,fctx) a c cf fd t ret p =
 					| None ->
 						raise_typing_error "Constructor of multi-type abstract must be defined before the individual @:to-functions are" cf.cf_pos
 				in
-				(* delay ctx PFinal (fun () -> unify ctx m tthis f.cff_pos); *)
+				(* schedule ctx StageFinal (fun () -> unify ctx m tthis f.cff_pos); *)
 				let args = match follow (monomorphs a.a_params ctor.cf_type) with
 					| TFun(args,_) -> List.map (fun (_,_,t) -> t) args
 					| _ -> die "" __LOC__
 				in
 				args
 			end else
-				match cf.cf_type with
+				match follow_lazy cf.cf_type with
 				| TFun([_;(_,true,t)],_) when is_pos_infos t -> [t]
 				| _ -> []
 			in
@@ -1156,7 +1410,7 @@ let type_opt (ctx,cctx,fctx) p mode t =
 	| _ ->
 		Typeload.load_type_hint ctx p mode t
 
-let setup_args_ret ctx cctx fctx name fd p =
+let setup_args_ret ?(from_cast=false) ctx cctx fctx name fd p =
 	let c = cctx.tclass in
 	let mk = AtomicLazy.from_fun (fun () ->
 		if String.length name < 4 then
@@ -1195,8 +1449,18 @@ let setup_args_ret ctx cctx fctx name fd p =
 	let ret = if fctx.field_kind = CfrConstructor then
 		ctx.t.tvoid
 	else begin
-		let def () =
-			type_opt (ctx,cctx,fctx) p LoadReturn fd.f_type
+		let def () = match fd.f_type,fd.f_expr with
+			| None,Some e when not fctx.is_macro && not (TypeBinding.returns_value e) ->
+				(* syntactic Void (Haxe 6 rule): no `return <expr>` in the body *)
+				ctx.t.tvoid
+			| None,_ when from_cast && not fctx.is_macro && (match cctx.abstract with Some a -> a.a_params = [] | None -> false) ->
+				(* a @:from cast function returns the abstract: known without typing
+				   its body, which the search of the casts of the abstract would
+				   otherwise do for every unification with it (false inference
+				   cycles) *)
+				(match cctx.abstract with Some a -> TAbstract(a,[]) | None -> die "" __LOC__)
+			| _ ->
+				type_opt (ctx,cctx,fctx) p LoadReturn fd.f_type
 		in
 		maybe_use_property_type fd.f_type (fun () -> match AtomicLazy.force mk with MKGetter | MKSetter -> true | _ -> false) def
 	end in
@@ -1207,13 +1471,76 @@ let setup_args_ret ctx cctx fctx name fd p =
 			None
 	in
 	let is_extern = fctx.is_extern || has_class_flag ctx.c.curclass CExtern in
+	(* The arguments of the field this method overrides or implements (Haxe 6
+	   rule): an argument without type hint has the type of the same argument
+	   there, known before the body is typed. Only for a field of the same arity
+	   and without type parameters of its own. *)
+	let inherits = not (fctx.is_static || fctx.is_macro || fctx.field_kind = CfrConstructor || cctx.abstract <> None || fd.f_params <> []) in
+	let nargs = List.length fd.f_args in
+	(* The declared arguments of the field overridden or implemented, from the
+	   super class then the interfaces: read through [declared_args], never by
+	   typing its body (its signature can depend on it). *)
+	let inherited_args = AtomicLazy.from_fun (fun () ->
+		if not inherits then
+			None
+		else begin
+			let parents = (match c.cl_super with Some st -> [st] | None -> []) @ c.cl_implements in
+			let rec loop = function
+				| [] -> None
+				| (cp,tl) :: l ->
+					match (try Some (raw_class_field (fun f -> f.cf_type) cp tl name) with Not_found -> None) with
+					| Some (Some (c2,tl2),_,cf) when cf.cf_params = [] ->
+						begin match find_declared_args c2 cf.cf_name with
+						| Some (n,f) when n = nargs -> Some (fun i -> Option.map (apply_params c2.cl_params tl2) (f i))
+						| _ -> loop l
+						end
+					| _ -> loop l
+			in
+			loop parents
+		end
+	) in
+	let inherited_arg i = match AtomicLazy.force inherited_args with
+		| Some f -> f i
+		| None -> None
+	in
+	(* registers the declared types of the arguments of this method *)
+	let declared = if not inherits then [||] else begin
+		let declared = Array.init nargs (fun i -> AtomicLazy.from_fun (fun () ->
+			let (_,_,_,cto,eo) = List.nth fd.f_args i in
+			match cto,eo with
+			| Some _,_ -> Some (type_opt (ctx,cctx,fctx) p LoadNormal cto)
+			| None,Some e when TypeBinding.literal_type ctx.t e <> None -> TypeBinding.literal_type ctx.t e
+			| None,_ -> inherited_arg i
+		)) in
+		set_declared_args c name nargs (fun i -> AtomicLazy.force declared.(i));
+		declared
+	end in
+	(* the declared type of argument [i], known when typing it *)
+	let offer i t = if i < Array.length declared then AtomicLazy.offer declared.(i) t in
 	let type_arg i opt cto p =
-		let def () =
-			type_opt (ctx,cctx,fctx) p LoadNormal cto
+		let def () = match cto,(try let (_,_,_,_,eo) = List.nth fd.f_args i in eo with _ -> None) with
+			| None,Some e when not fctx.is_macro ->
+				(* an argument typed by its literal default value (Haxe 6 rule) *)
+				begin match TypeBinding.literal_type ctx.t e with
+				| Some t -> offer i (Some t); t
+				| None -> let t = inherited_arg i in offer i t; (match t with Some t -> t | None -> type_opt (ctx,cctx,fctx) p LoadNormal cto)
+				end
+			| None,_ ->
+				let t = inherited_arg i in
+				offer i t;
+				(match t with Some t -> t | None -> type_opt (ctx,cctx,fctx) p LoadNormal cto)
+			| _ ->
+				let t = type_opt (ctx,cctx,fctx) p LoadNormal cto in
+				offer i (Some t);
+				t
 		in
 		if i = 0 then maybe_use_property_type cto (fun () -> match AtomicLazy.force mk with MKSetter -> true | _ -> false) def else def()
 	in
 	let args = new FunctionArguments.function_arguments ctx.com type_arg is_extern fctx.is_display_field abstract_this fd.f_args in
+	(* the declared types are all known once the arguments are typed: known,
+	   they no longer keep the typing context, which would keep the compilation
+	   alive as long as the class (see [Typecore.declared_args]) *)
+	Array.iter (fun l -> ignore (AtomicLazy.force l)) declared;
 	args,ret
 
 let create_method (ctx,cctx,fctx) c f cf fd p =
@@ -1294,7 +1621,7 @@ let create_method (ctx,cctx,fctx) c f cf fd p =
 	end;
 
 	ctx.type_params <- params @ ctx.type_params;
-	let args,ret = setup_args_ret ctx cctx fctx (fst f.cff_name) fd p in
+	let args,ret = setup_args_ret ~from_cast:(Meta.has Meta.From f.cff_meta) ctx cctx fctx (fst f.cff_name) fd p in
 	let is_coroutine = Meta.has Meta.Coroutine f.cff_meta in
 	let function_mode = if is_coroutine then FunCoroutine else FunFunction in
 	let targs = args#for_type in
@@ -1391,14 +1718,14 @@ let create_method (ctx,cctx,fctx) c f cf fd p =
 		TypeBinding.bind_method ctx cctx fctx fmode cf t args ret fd.f_expr function_mode (match fd.f_expr with Some e -> snd e | None -> f.cff_pos)
 	else begin
 		if fctx.is_display_field then begin
-			delay ctx.g PTypeField (fun () ->
+			schedule ctx.g StageBodies (fun () ->
 				(* We never enter type_function so we're missing out on the argument processing there. Let's do it here. *)
 				let ctx = TyperManager.clone_for_expr ctx fmode function_mode in
 				ignore(args#for_expr ctx)
 			);
 			check_field_display ctx fctx c cf;
 		end else
-			delay ctx.g PTypeField (fun () ->
+			add_program_unit ctx.g (fun () ->
 				let ctx = TyperManager.clone_for_expr ctx fmode function_mode in
 				args#verify_extern ctx
 			);
@@ -1428,8 +1755,11 @@ let create_property (ctx,cctx,fctx) c f cf (get,set,t,eo) p =
 		if fctx.is_static then begin
 			let cf = PMap.find m c.cl_statics in
 			(cf.cf_type,cf) :: (List.map (fun cf -> cf.cf_type,cf) cf.cf_overloads)
-		end else
+		end else begin
+			(* records what is read of the class and the ones it extends *)
+			if !DepRecord.enabled then (try ignore(raw_class_field (fun f -> f.cf_type) c (extract_param_types c.cl_params) m) with Not_found -> ());
 			get_overloads ctx.com c m
+		end
 	in
 	if fctx.is_abstract_member then add_class_field_flag cf CfImpl;
 	let check_method m t is_getter =
@@ -1452,9 +1782,9 @@ let create_property (ctx,cctx,fctx) c f cf (get,set,t,eo) p =
 				| _ -> acc
 			) f2.cf_meta f.cff_meta;
 			(* Now that we know there is a field, we have to delay the actual unification even further. The reason is that unification could resolve
-			   TLazy, which would then cause field typing before we're done with our PConnectField pass. This could cause interface fields to not
+			   TLazy, which would then cause field typing before we're done with our StageMembers pass. This could cause interface fields to not
 			   be generated in time. *)
-			delay ctx.g PForce (fun () ->
+			add_program_check ctx.g (fun () ->
 				try
 					(match f2.cf_kind with
 						| Method MethMacro ->
@@ -1518,7 +1848,7 @@ let create_property (ctx,cctx,fctx) c f cf (get,set,t,eo) p =
 		with Not_found ->
 			()
 	in
-	let delay_check = delay ctx.g PConnectField in
+	let delay_check f = Queue.push (DepRecord.capture f) cctx.connections in
 	let get = (match get with
 		| "null",_ -> AccNo
 		| "dynamic",_ -> AccCall
@@ -1526,12 +1856,12 @@ let create_property (ctx,cctx,fctx) c f cf (get,set,t,eo) p =
 		| "default",_ -> AccNormal
 		| "get",pget ->
 			let get = "get_" ^ name in
-			if fctx.is_display_field && DisplayPosition.display_position#enclosed_in pget then delay ctx.g PConnectField (fun () -> display_accessor get pget);
+			if fctx.is_display_field && DisplayPosition.display_position#enclosed_in pget then schedule ctx.g StageMembers (fun () -> display_accessor get pget);
 			if not cctx.is_lib then delay_check (fun() -> check_method get t_get true);
 			AccCall
 		| "private get",pget ->
 			let get = "get_" ^ name in
-			if fctx.is_display_field && DisplayPosition.display_position#enclosed_in pget then delay ctx.g PConnectField (fun () -> display_accessor get pget);
+			if fctx.is_display_field && DisplayPosition.display_position#enclosed_in pget then schedule ctx.g StageMembers (fun () -> display_accessor get pget);
 			if not cctx.is_lib then delay_check (fun() -> check_method get t_get true);
 			AccPrivateCall
 		| _,pget ->
@@ -1550,12 +1880,12 @@ let create_property (ctx,cctx,fctx) c f cf (get,set,t,eo) p =
 		| "default",_ -> AccNormal
 		| "set",pset ->
 			let set = "set_" ^ name in
-			if fctx.is_display_field && DisplayPosition.display_position#enclosed_in pset then delay ctx.g PConnectField (fun () -> display_accessor set pset);
+			if fctx.is_display_field && DisplayPosition.display_position#enclosed_in pset then schedule ctx.g StageMembers (fun () -> display_accessor set pset);
 			if not cctx.is_lib then delay_check (fun() -> check_method set t_set false);
 			AccCall
 		| "private set",pset ->
 			let set = "set_" ^ name in
-			if fctx.is_display_field && DisplayPosition.display_position#enclosed_in pset then delay ctx.g PConnectField (fun () -> display_accessor set pset);
+			if fctx.is_display_field && DisplayPosition.display_position#enclosed_in pset then schedule ctx.g StageMembers (fun () -> display_accessor set pset);
 			if not cctx.is_lib then delay_check (fun() -> check_method set t_set false);
 			AccPrivateCall
 		| _,pset ->
@@ -1615,7 +1945,10 @@ let init_field (ctx,cctx,fctx) f cf =
 			);
 		| None -> ()
 	end;
-	let cf =
+	(* the signature the field declares: a node of its own, which only reads
+	   the declaration without its body *)
+	let key = DepRecord.field_key_of c.cl_path name ~constructor:(fctx.field_kind = CfrConstructor) ~static:(fctx.is_static || fctx.is_macro && ctx.com.is_macro_context) in
+	let cf = DepRecord.with_consumer key "declared sig" c.cl_module (DepRecord.field_decl c cf) cf.cf_pos (fun () ->
 		match f.cff_kind with
 		| (FVar _ | FProp _) when fctx.field_kind = CfrConstructor ->
 			raise_typing_error "A constructor must be a function" p
@@ -1626,10 +1959,10 @@ let init_field (ctx,cctx,fctx) f cf =
 			create_method (ctx,cctx,fctx) c f cf fd p
 		| FProp (get,set,t,eo) ->
 			create_property (ctx,cctx,fctx) c f cf (get,set,t,eo) p
-	in
+	) in
 	(if (fctx.is_static || fctx.is_macro && ctx.com.is_macro_context) then add_class_field_flag cf CfStatic);
 	if Meta.has Meta.InheritDoc cf.cf_meta then
-		delay ctx.g PTypeField (fun() -> InheritDoc.build_class_field_doc ctx (Some c) cf)
+		schedule ctx.g StageSigs (fun() -> InheritDoc.build_class_field_doc ctx (Some c) cf)
 
 let check_overload ctx f fs is_extern_class =
 	try
@@ -1676,13 +2009,23 @@ let check_overloads ctx c =
 	List.iter check_field c.cl_ordered_statics;
 	Option.may check_field c.cl_constructor
 
-let finalize_class cctx =
-	(* push delays in reverse order so they will be run in correct order *)
-	List.iter (fun (ctx,r) ->
-		(match r with
-		| None -> ()
-		| Some r -> delay ctx.g PTypeField (fun() -> ignore(lazy_type r)))
-	) cctx.delayed_expr
+(* The fields of the class are typed by [program], in declaration order: those
+   whose type is inferred from their body first, with those of every other
+   class, then the bodies of those whose type is declared. *)
+let finalize_class ctx cctx =
+	let sigs,bodies = List.partition (fun (_,_,_,is_sig) -> is_sig) (List.rev cctx.delayed_expr) in
+	begin match List.filter_map (fun (_,_,r,_) -> r) sigs with
+		| [] -> ()
+		| rl -> add_program_sig_unit ctx.g cctx.tclass.cl_module (fun () -> List.iter (fun r -> ignore(lazy_type r)) rl)
+	end;
+	match List.filter_map (fun (_,cf,r,_) -> Option.map (fun r -> (cf,r)) r) bodies with
+	| [] ->
+		()
+	| l ->
+		(* when bodies are typed in parallel, each body is claimed by the domain typing it *)
+		add_program_body_unit ctx.g cctx.tclass.cl_module (fun () -> List.iter (fun (cf,r) ->
+			if !TypingLock.active then force_field_body cf else ignore(lazy_type r)
+		) l)
 
 let create_class_field cctx f  =
 	let cf = {(mk_field (fst f.cff_name) ~public:(is_public cctx f.cff_access None) t_dynamic f.cff_pos (pos f.cff_name)) with
@@ -1697,22 +2040,22 @@ let init_class ctx_c cctx c p herits fields =
 	let fields = build_fields (ctx_c,cctx) c fields in
 	begin match cctx.core_api_check with
 	| CoreApiConfig.On ->
-		if com.display.dms_check_core_api then delay ctx_c.g PForce (fun() -> init_core_api ctx_c c)
+		if com.display.dms_check_core_api then add_program_check ctx_c.g (fun() -> init_core_api ctx_c c)
 	| CoreApiConfig.Implied ->
-		if com.display.dms_check_core_api then delay ctx_c.g PForce (fun() ->
+		if com.display.dms_check_core_api then add_program_check ctx_c.g (fun() ->
 			try init_core_api ctx_c c
 			with
 			| Error { err_message = Module_not_found _ | Type_not_found _ } -> ()
-			| Error err -> com.error_ext err
+			| Error err -> (Common.error_ext com) err
 		)
 	| CoreApiConfig.Off -> ()
 	end;
 	if not cctx.is_lib then begin
-		delay ctx_c.g PForce (fun() -> check_overloads ctx_c c);
+		add_program_check ctx_c.g (fun() -> check_overloads ctx_c c);
 		begin match c.cl_super with
 		| Some(csup,tl) ->
 			if (has_class_flag csup CAbstract) && not (has_class_flag c CAbstract) then
-				delay ctx_c.g PForce (fun () -> TypeloadCheck.Inheritance.check_abstract_class ctx_c c csup tl);
+				add_program_check ctx_c.g (fun () -> TypeloadCheck.Inheritance.check_abstract_class ctx_c c csup tl);
 		| None ->
 			()
 		end
@@ -1749,6 +2092,12 @@ let init_class ctx_c cctx c p herits fields =
 		let display_modifier = Typeload.check_field_access ctx_c f in
 		let fctx = create_field_context ctx_c cctx f ctx_c.m.is_display_file display_modifier in
 		let cf = create_class_field cctx f in
+		let cf = match fctx.field_kind with
+			| CfrConstructor -> Graft.graft_field c EntityKey.KConstructor cf
+			| CfrStatic -> Graft.graft_field c EntityKey.KStatic cf
+			| CfrMember -> Graft.graft_field c EntityKey.KMember cf
+			| CfrInit -> cf
+		in
 		let ctx = create_typer_context_for_field ctx_c cctx fctx f cf in
 		try
 			if fctx.is_field_debug then print_endline ("Created field context: " ^ dump_field_context fctx);
@@ -1829,12 +2178,12 @@ let init_class ctx_c cctx c p herits fields =
 	end;
 	c.cl_ordered_statics <- List.rev c.cl_ordered_statics;
 	c.cl_ordered_fields <- List.rev c.cl_ordered_fields;
-	delay ctx_c.g PConnectField (fun () -> match follow c.cl_type with
+	Queue.push (fun () -> match follow c.cl_type with
 		| TAnon an ->
 			an.a_fields <- c.cl_statics
 		| _ ->
 			die "" __LOC__
-	);
+	) cctx.connections;
 	(*
 		make sure a default contructor with same access as super one will be added to the class structure at some point.
 	*)
@@ -1871,5 +2220,5 @@ let init_class ctx_c cctx c p herits fields =
 	end;
 	if not has_struct_init then
 		(* add_constructor does not deal with overloads correctly *)
-		if not com.config.pf_overload then delay_late ctx_c.g PConnectField (fun() -> TypeloadFunction.add_constructor ctx_c c cctx.force_constructor p);
-	finalize_class cctx
+		if not com.config.pf_overload then Queue.push (DepRecord.capture (fun() -> TypeloadFunction.add_constructor ctx_c c cctx.force_constructor p)) cctx.late_connections;
+	finalize_class ctx_c cctx
