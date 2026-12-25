@@ -4542,7 +4542,7 @@ let link ctx objects enum_objects entry =
 			| None -> acc
 		) [] gorder));
 	} in
-	code, gnames
+	code, gnames, PhysProto.fold (fun _ p acc -> p :: acc) pfinal []
 
 type init_item =
 	| IClassInit of tclass * texpr
@@ -5492,11 +5492,11 @@ let generate_code ?(sequential=false) com =
 	);
 	t2();
 	let all = Array.of_list (class_objects @ [entry_object]) in
-	let code, gnames = link ctx all enum_objects entry in
+	let code, gnames, protos = link ctx all enum_objects entry in
 	t();
 	if ctx.optimize && ctx.hl2 && not (Gctx.raw_defined com "hl_no_stack_alloc") then begin
 		let t = timer ["generate";"hl";"escape"] in
-		let code = Parallel.run_with_pool com.pool (fun pool -> Hlescape.optimize pool (get_no_store com) code) in
+		let code = Parallel.run_with_pool com.pool (fun pool -> Hlescape.optimize pool (get_no_store com) code protos) in
 		t();
 		code, gnames
 	end else
