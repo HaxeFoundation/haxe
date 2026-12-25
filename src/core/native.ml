@@ -20,15 +20,21 @@ let get_native_name meta =
 	| _ ->
 		Error.raise_typing_error "String expected" mp
 
-(* Rewrites class or enum paths if @:native metadata is set *)
+(* Rewrites class or enum paths if @:native metadata is set; a declaration
+   that has its native name already was rewritten by a previous compilation of
+   the server *)
 let apply_native_paths t =
+	let rewrite : 'a . metadata -> 'a -> ('a -> string) -> (string -> 'a) -> metadata_entry * 'a = fun meta current real parse ->
+		let name,p = get_native_name meta in
+		let name = parse name in
+		if name = current && Meta.has Meta.RealPath meta then raise Not_found;
+		(Meta.RealPath,[Ast.EConst (Ast.String (real current,SDoubleQuotes)), p], p), name
+	in
 	let get_real_name meta name =
-		let name',p = get_native_name meta in
-		(Meta.RealPath,[Ast.EConst (Ast.String (name,SDoubleQuotes)), p], p), name'
+		rewrite meta name (fun s -> s) (fun s -> s)
 	in
 	let get_real_path meta path =
-		let name,p = get_native_name meta in
-		(Meta.RealPath,[Ast.EConst (Ast.String (s_type_path path,SDoubleQuotes)), p], p), parse_path name
+		rewrite meta path s_type_path parse_path
 	in
 	try
 		(match t with
