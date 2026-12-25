@@ -709,6 +709,12 @@
 		"deprecated": "OldErrorFormat has been removed in Haxe 5"
 	},
 	{
+		"name": "ParallelTyping",
+		"define": "parallel-typing",
+		"doc": "Type on several domains (docs/incremental-compilation.md, phase 3.5): on by default, `-D parallel-typing=0` types on one domain.",
+		"params": ["0"]
+	},
+	{
 		"name": "PhpPrefix",
 		"define": "php-prefix",
 		"doc": "Root namespace for generated php classes. E.g. if compiled with`-D php-prefix=some.sub`, then all classes will be generated in `\\some\\sub` namespace.",

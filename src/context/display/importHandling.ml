@@ -120,11 +120,11 @@ let init_import ctx path mode p =
 		let add_static_init t name s =
 			match resolve_typedef t with
 			| TClassDecl c ->
-				ignore(c.cl_build());
+				ignore((TAccess.build c));
 				let cf = PMap.find s (TAccess.Members.statics c) in
 				static_field_resolution c cf name p
 			| TAbstractDecl ({a_impl = Some c} as a) ->
-				ignore(c.cl_build());
+				ignore((TAccess.build c));
 				let cf = PMap.find s (TAccess.Members.statics c) in
 				static_abstract_field_resolution a c cf name p
 			| TEnumDecl en ->
@@ -205,7 +205,7 @@ let init_import ctx path mode p =
 						match md.m_statics with
 						| Some c ->
 							(try
-								ignore(c.cl_build());
+								ignore((TAccess.build c));
 								let rec loop fl =
 									match fl with
 									| [] -> raise Not_found
@@ -290,6 +290,42 @@ let handle_using ctx path p =
 	in
 	types,filter_classes
 
+(* Resolves the pending `using` statements of the module of [ctx]. In
+   parallel typing, they are resolved by the task that loaded the module, and
+   also by any domain about to read them (a body of the module typed by
+   another task): each one resolves them without waiting for the others (a
+   resolution can wait for another domain), the first one done publishes
+   them. A domain reading them while it resolves them sees those resolved so
+   far, as on one domain. *)
+let resolve_pending_usings ctx =
+	if not !TypingLock.active then begin
+		let pending = List.rev ctx.m.pending_usings in
+		ctx.m.pending_usings <- [];
+		List.iter (fun resolve -> ctx.m.module_using <- resolve () @ ctx.m.module_using) pending
+	end else TypingLock.protect (fun () ->
+		let me = Domain.self () in
+		match ctx.m.pending_usings with
+		| [] -> ()
+		| _ when List.memq me ctx.m.usings_resolvers -> ()
+		| pending ->
+			ctx.m.usings_resolvers <- me :: ctx.m.usings_resolvers;
+			Std.finally (fun () ->
+				ctx.m.usings_resolvers <- List.filter (fun d -> d != me) ctx.m.usings_resolvers
+			) (fun () ->
+				let resolved = List.fold_left (fun acc resolve -> resolve () @ acc) ctx.m.module_using (List.rev pending) in
+				(* not resolved by another domain meanwhile *)
+				if ctx.m.pending_usings == pending then begin
+					ctx.m.module_using <- resolved;
+					ctx.m.pending_usings <- []
+				end
+			) ()
+	)
+
+(* The `using` of the module of [ctx], for reading. *)
+let module_using ctx =
+	if !TypingLock.active && ctx.m.pending_usings <> [] then resolve_pending_usings ctx;
+	ctx.m.module_using
+
 let init_using ctx path p =
 	let types,filter_classes = handle_using ctx path p in
 	(* do the import first *)
@@ -297,4 +333,5 @@ let init_using ctx path p =
 		ctx.m.import_resolution#add (module_type_resolution mt None p)
 	) (List.rev types);
 	(* delay the using since we need to resolve typedefs *)
-	schedule_late ctx.g StageMembers (fun () -> ctx.m.module_using <- filter_classes types @ ctx.m.module_using)
+	ctx.m.pending_usings <- (fun () -> filter_classes types) :: ctx.m.pending_usings;
+	schedule_late ctx.g StageMembers (fun () -> resolve_pending_usings ctx)

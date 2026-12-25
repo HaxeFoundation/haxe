@@ -237,6 +237,47 @@ let load_coro ctx =
 			()
 	) m.m_types
 
+(* Runs typing tasks on the domains of the compilation's pool, re-raising the
+   exception of the first failed task (in task order) once all are done. The
+   tasks are started in their order (see [Claims.in_order]). *)
+let run_parallel_tasks com stage tasks =
+	let results = Array.make (Array.length tasks) None in
+	let timer_ctx = com.timer_ctx in
+	let lock = TypingLock.lock in
+	let waited0 = lock.waited and waits0 = lock.waits in
+	let spec0 = Atomic.get Claims.speculations and spec_done0 = Atomic.get Claims.speculations_done in
+	let order0 = Array.copy Claims.order_waited and norder0 = Array.copy Claims.order_waits in
+	let claims0 = Array.copy Claims.waited and nclaims0 = Array.copy Claims.waits and breaks0 = Array.copy Claims.breaks in
+	Claims.start_tasks (Array.length tasks);
+	Timer.time timer_ctx ["typing";"parallel";ProgramStage.stage_name stage] (fun () ->
+		Parallel.run_with_pool com.sctx.pool (fun pool ->
+			Parallel.on_each_domain pool (fun () ->
+				let rec loop () = match Claims.next_task () with
+					| None ->
+						()
+					| Some i ->
+						(try Claims.run_task i tasks.(i) with exc -> results.(i) <- Some (exc,Printexc.get_raw_backtrace ()));
+						loop ()
+				in
+				loop ()
+			)
+		)
+	) ();
+	Timer.add_extra timer_ctx "wait: typing lock" (lock.waited -. waited0) (lock.waits - waits0);
+	Array.iteri (fun k name ->
+		Timer.add_extra timer_ctx ("wait: " ^ name) (Claims.waited.(k) -. claims0.(k)) (Claims.waits.(k) - nclaims0.(k));
+		Timer.add_extra timer_ctx ("cycles broken: " ^ name) 0. (Claims.breaks.(k) - breaks0.(k))
+	) Claims.kind_names;
+	Timer.add_extra timer_ctx "macros out of order" 0. (Atomic.get Claims.speculations - spec0);
+	Timer.add_extra timer_ctx "macros out of order, done so" 0. (Atomic.get Claims.speculations_done - spec_done0);
+	Array.iteri (fun k name ->
+		Timer.add_extra timer_ctx ("wait: order before " ^ name) (Claims.order_waited.(k) -. order0.(k)) (Claims.order_waits.(k) - norder0.(k))
+	) Claims.order_reasons;
+	Array.iter (function
+		| Some (exc,bt) -> Printexc.raise_with_backtrace exc bt
+		| None -> ()
+	) results
+
 let create com macros =
 	let rec ctx = {
 		com = com;
@@ -245,11 +286,16 @@ let create com macros =
 			core_api = None;
 			macros = macros;
 			module_check_policies = [];
-			program = Array.init ProgramStage.stage_count (fun _ -> make_program_stage ());
-			program_min_stage = 0;
+			program = make_program_queues ();
 			typer_shuffle = (match Sys.getenv_opt "HAXE_TYPER_SHUFFLE" with
 				| None | Some "" -> None
 				| Some seed -> Some (Random.State.make [|Hashtbl.hash seed|]));
+			(* with -D fail-fast, the first error stops typing: sequential *)
+			(* on by default, off with -D parallel-typing=0 *)
+			run_parallel = (if Parallel.is_enabled () && Define.defined_value_safe com.defines Define.ParallelTyping <> "0" && not com.is_macro_context && com.display.dms_kind = DMNone && not (Common.fail_fast com) then
+				Some (run_parallel_tasks com)
+			else
+				None);
 			retain_meta = Common.defined com Define.RetainUntypedMeta;
 			global_using = [];
 			complete = false;
@@ -258,7 +304,17 @@ let create com macros =
 			return_partial_type = false;
 			t_dynamic_def = t_dynamic;
 			continuation_api = None;
-			do_macro = MacroContext.type_macro;
+			do_macro = (fun ctx mode cpath f el p ->
+				(* an expression macro already loaded can run before the tasks before
+				   this one are done: it waits for them at its first access to what the
+				   macros share (Claims.speculating) *)
+				let speculate = mode = MExpr && Claims.ahead_of_order () && MacroContext.is_macro_loaded ctx cpath f in
+				if not speculate then Claims.in_order Claims.OrderMacro;
+				Claims.with_macro_claim (fun () -> TypingLock.protect (fun () ->
+					if !TypingLock.active then MacroContext.Interp.ensure_thread_eval ();
+					Claims.speculate speculate (fun () -> MacroContext.type_macro ctx mode cpath f el p)
+				))
+			);
 			do_load_macro = MacroContext.load_macro';
 			do_load_module = TypeloadModule.load_module;
 			do_load_type_def = Typeload.load_type_def;
@@ -272,8 +328,9 @@ let create com macros =
 			curmod = null_module;
 			import_resolution = new resolution_list ["import";"typer"];
 			own_resolution = None;
-			enum_with_type = None;
 			module_using = [];
+			pending_usings = [];
+			usings_resolvers = [];
 			import_statements = [];
 			is_display_file = false;
 		};

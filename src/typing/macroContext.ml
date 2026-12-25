@@ -342,7 +342,7 @@ let make_macro_api ctx mctx p =
 		is_local_class c || List.memq c !MacroApi.expansion_built
 	in
 	let field_body_read cf =
-		if List.exists (fun (_,_,cf',_) -> cf' == cf) !TypeloadFields.TypeBinding.fields_being_inferred then
+		if List.exists (fun (_,_,cf',_) -> cf' == cf) (DomainLocal.get TypeloadFields.TypeBinding.fields_being_inferred) then
 			raise_typing_error (Printf.sprintf "Cycle detected while typing: a macro reads the body of %s, which is being typed" cf.cf_name) p
 	in
 	let declared_meta_read c =
@@ -489,7 +489,7 @@ let make_macro_api ctx mctx p =
 			ctx.f.curfield.cf_name;
 		);
 		MacroApi.get_local_using = (fun() ->
-			List.map fst ctx.m.module_using;
+			List.map fst (ImportHandling.module_using ctx);
 		);
 		MacroApi.get_local_imports = (fun() ->
 			ctx.m.import_statements;
@@ -834,8 +834,9 @@ let load_macro_module mctx com cpath display p =
 		curmod = mloaded;
 		import_resolution = new resolution_list ["import";s_type_path cpath];
 		own_resolution = None;
-		enum_with_type = None;
 		module_using = [];
+		pending_usings = [];
+		usings_resolvers = [];
 		import_statements = [];
 		is_display_file = (com.display.dms_kind <> DMNone && DisplayPosition.display_position#is_in_file (Path.UniqueKey.lazy_key mloaded.m_extra.m_file));
 	}; *)
@@ -878,6 +879,12 @@ let load_macro'' com mctx display cpath fname p =
 			meth
 		in
 		macro_timer com.timer_ctx timer_level ["typing";s_type_path cpath ^ "." ^ fname] None f ()
+
+(* Whether macro [cpath.f] was loaded (its first call loads and types its module). *)
+let is_macro_loaded ctx cpath f =
+	match ctx.g.macros with
+	| None -> false
+	| Some (_,mctx) -> (try ignore (mctx.com.part_scope.cached_macros#find (cpath,f)); true with Not_found -> false)
 
 let load_macro' ctx display cpath f p =
 	(* TODO: The only reason this nonsense is here is because this is the signature

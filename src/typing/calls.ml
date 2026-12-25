@@ -155,14 +155,14 @@ let rec acc_get ctx g =
 							| [] -> raise Not_found
 						in
 						loop c.cl_module.m_types
-					with Not_found ->
+					with Not_found -> TypingLock.protect @@ fun () ->
 						let c2 = mk_class c.cl_module mpath c.cl_pos null_pos in
 						c.cl_module.m_types <- (TClassDecl c2) :: c.cl_module.m_types;
 						c2
 				in
 				let cf = try
 					PMap.find cf.cf_name (TAccess.Members.statics c2)
-				with Not_found ->
+				with Not_found -> TypingLock.protect @@ fun () ->
 					let cf = {cf with cf_kind = Method MethNormal} in
 					c2.cl_statics <- PMap.add cf.cf_name cf (TAccess.Members.statics c2);
 					c2.cl_ordered_statics <- cf :: (TAccess.Members.ordered_statics c2);
@@ -448,8 +448,8 @@ let array_access ctx e1 e2 mode p =
 		let base_ok = ref true in
 		let rec loop ?(skip_abstract=false) et =
 			match skip_abstract,follow et with
-			| _, TInst ({ cl_array_access = Some t; cl_params = pl },tl) ->
-				apply_params pl tl t
+			| _, TInst ({ cl_params = pl } as c,tl) when TAccess.Header.array_access c <> None ->
+				apply_params pl tl (Option.get (TAccess.Header.array_access c))
 			| _, TInst ({ cl_params = pl } as c,tl) when TAccess.Header.super c <> None ->
 				let c,stl = Option.get (TAccess.Header.super c) in
 				apply_params pl tl (loop (TInst (c,stl)))

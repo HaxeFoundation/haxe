@@ -39,7 +39,7 @@ type class_init_ctx = {
 	abstract : tabstract option;
 	mutable has_display_field : bool;
 	(* the fields to type, with whether their type is inferred from their body *)
-	mutable delayed_expr : (typer * tlazy ref option * bool) list;
+	mutable delayed_expr : (typer * tclass_field * tlazy ref option * bool) list;
 	mutable force_constructor : bool;
 	mutable uninitialized_final : tclass_field list;
 	(* the connection of the members of the class (accessor checks, statics of
@@ -699,7 +699,7 @@ module TypeBinding = struct
 	   placeholder type of another field of this stack is part of a cross-field
 	   inference cycle, resolved today by typing order (a cycle error in Haxe 6).
 	   A field reading its own placeholder (self recursion) is fine. *)
-	let fields_being_inferred : (tlazy ref * typer * tclass_field * bool) list ref = ref []
+	let fields_being_inferred : (tlazy ref * typer * tclass_field * bool) list DomainLocal.t = DomainLocal.make (fun () -> [])
 
 	let rec is_full_type t =
 		match t with
@@ -710,9 +710,10 @@ module TypeBinding = struct
 
 	(* Pairs already reported, for the current compilation. *)
 	let reported_cycles : (int * pos * string) list ref = ref []
+	let reported_cycles_mutex = Mutex.create ()
 
 	let () = TFunctions.lazy_processing_read_hook := (fun r ->
-		match !fields_being_inferred with
+		match DomainLocal.get fields_being_inferred with
 		| (r_top,ctx,cf_reader,_) :: rest when r_top != r ->
 			(* Only fields whose type is inferred from their body form an inference
 			   cycle: an annotated field's type is known from its declaration. A
@@ -722,9 +723,13 @@ module TypeBinding = struct
 			   reader sees the final type. *)
 			let complete = match !r with LProcessing t -> is_full_type t | _ -> false in
 			begin match List.find_opt (fun (r',_,_,_) -> r' == r) rest with
-			| Some (_,_,cf_read,true) when not complete && not (List.mem (ctx.com.part_scope.compilation_step,cf_reader.cf_name_pos,cf_read.cf_name) !reported_cycles) ->
+			| Some (_,_,cf_read,true) when not complete && Mutex.protect reported_cycles_mutex (fun () ->
 				let step = ctx.com.part_scope.compilation_step in
-				reported_cycles := (step,cf_reader.cf_name_pos,cf_read.cf_name) :: List.filter (fun (step',_,_) -> step' = step) !reported_cycles;
+				let key = (step,cf_reader.cf_name_pos,cf_read.cf_name) in
+				not (List.mem key !reported_cycles) && begin
+					reported_cycles := key :: List.filter (fun (step',_,_) -> step' = step) !reported_cycles;
+					true
+				end) ->
 				display_error ctx.com (Printf.sprintf "%s reads the type of %s while it is being inferred (inference cycle between fields): add a type annotation to one of them" cf_reader.cf_name cf_read.cf_name) cf_reader.cf_name_pos
 			| _ ->
 				()
@@ -757,18 +762,21 @@ module TypeBinding = struct
 		| _ -> None
 
 	(* Number of reported errors when the typing of each field of [fields_being_inferred] started. *)
-	let errors_at_start : int list ref = ref []
+	let errors_at_start : int list DomainLocal.t = DomainLocal.make (fun () -> [])
 
 	(* The typing of a field runs as its [sig] query when its type is inferred
 	   from its body, and as its [body] query when its type is declared. *)
 	let while_inferring r ctx cf ~inferred f =
-		fields_being_inferred := (r,ctx,cf,inferred) :: !fields_being_inferred;
-		errors_at_start := Atomic.get Common.reported_errors :: !errors_at_start;
+		DomainLocal.set fields_being_inferred ((r,ctx,cf,inferred) :: DomainLocal.get fields_being_inferred);
+		DomainLocal.set errors_at_start (DomainLocal.get Common.reported_errors :: DomainLocal.get errors_at_start);
 		let path = ctx.c.curclass.cl_path in
 		let q = Query.make (if inferred then Query.Sig(path,cf.cf_name) else Query.Body(path,cf.cf_name)) in
+		(* the body is being typed, whatever demanded it *)
+		body_started cf;
 		Std.finally (fun () ->
-			fields_being_inferred := List.tl !fields_being_inferred;
-			errors_at_start := List.tl !errors_at_start
+			DomainLocal.set fields_being_inferred (List.tl (DomainLocal.get fields_being_inferred));
+			DomainLocal.set errors_at_start (List.tl (DomainLocal.get errors_at_start));
+			body_done cf
 		) (fun () -> Query.run q f) ()
 
 	(* Haxe 6 makes the field the unit of inference: a field's type must be fully
@@ -798,8 +806,8 @@ module TypeBinding = struct
 				false
 		in
 		(* a field whose typing reported an error is not reported again *)
-		let failed = match !errors_at_start with
-			| n :: _ -> Atomic.get Common.reported_errors > n
+		let failed = match DomainLocal.get errors_at_start with
+			| n :: _ -> DomainLocal.get Common.reported_errors > n
 			| [] -> false
 		in
 		if failed then begin
@@ -894,7 +902,7 @@ module TypeBinding = struct
 				force_macro true
 			else begin
 				cf.cf_type <- TLazy r;
-				cctx.delayed_expr <- (ctx,Some r,true) :: cctx.delayed_expr;
+				cctx.delayed_expr <- (ctx,cf,Some r,true) :: cctx.delayed_expr;
 			end
 		in
 		if ctx.com.display.dms_full_typing then begin
@@ -910,8 +918,9 @@ module TypeBinding = struct
 				if body_needed || is_sig then
 					cf.cf_type <- TLazy r
 				else
-					set_pending_body cf (fun () -> ignore(lazy_type r));
-				cctx.delayed_expr <- (ctx,Some r,is_sig) :: cctx.delayed_expr;
+					(* the domain typing it claimed it: no need to lock *)
+					set_pending_body cf (fun () -> ignore(force_lazy_unlocked r));
+				cctx.delayed_expr <- (ctx,cf,Some r,is_sig) :: cctx.delayed_expr;
 			end
 		end else if ctx.com.display.dms_force_macro_typing && fctx.is_macro && not ctx.com.is_macro_context then
 			force_macro true
@@ -920,7 +929,7 @@ module TypeBinding = struct
 				handle_display_field()
 			end else begin
 				if not (is_full_type cf.cf_type) then begin
-					cctx.delayed_expr <- (ctx, None, true) :: cctx.delayed_expr;
+					cctx.delayed_expr <- (ctx, cf, None, true) :: cctx.delayed_expr;
 					cf.cf_type <- TLazy r;
 				end else if fctx.expr_presence_matters then
 					cf.cf_expr <- Some (mk (TConst TNull) t_dynamic null_pos)
@@ -1006,7 +1015,7 @@ module TypeBinding = struct
 		in
 		let self = ref None in
 		let inferred = not (is_full_type t) in
-		let r = make_unforced_lazy t (fun () -> PendingBodies.remove pending_bodies cf; while_inferring (Option.get !self) ctx cf ~inferred (fun () ->
+		let r = make_unforced_lazy t (fun () -> while_inferring (Option.get !self) ctx cf ~inferred (fun () ->
 			(* type constant init fields (issue #1956) *)
 			if not ctx.g.return_partial_type || (match fst e with EConst _ -> true | _ -> false) then begin
 				enter_field_typing_pass ctx.g ("bind_var_expression",fst ctx.c.curclass.cl_path @ [snd ctx.c.curclass.cl_path;ctx.f.curfield.cf_name]);
@@ -1129,7 +1138,7 @@ module TypeBinding = struct
 						| _ -> TClass.set_cl_init c e);
 					let e = mk (TFunction tf) t p in
 					let e = match get_coro_config ctx cf.cf_meta with
-						| Some config -> Coro.fun_to_coro (Coro.create_coro_context ctx config (CoroTypes.ClassField(c, cf, tf, p)))
+						| Some config -> TypingLock.protect (fun () -> Coro.fun_to_coro (Coro.create_coro_context ctx config (CoroTypes.ClassField(c, cf, tf, p))))
 						| None -> e
 					in
 					cf.cf_expr <- Some e;
@@ -1143,8 +1152,6 @@ module TypeBinding = struct
 		   types are known from the declaration (see [setup_args_ret]) *)
 		let inferred = not (is_full_type t) in
 		let r = make_unforced_lazy t (fun () ->
-			(* the body is being typed, whatever demanded it *)
-			PendingBodies.remove pending_bodies cf;
 			while_inferring (Option.get !self) ctx cf ~inferred (fun () ->
 				if not ctx.g.return_partial_type then bind ();
 				t
@@ -1977,13 +1984,19 @@ let check_overloads ctx c =
    whose type is inferred from their body first, with those of every other
    class, then the bodies of those whose type is declared. *)
 let finalize_class ctx cctx =
-	let sigs,bodies = List.partition (fun (_,_,is_sig) -> is_sig) (List.rev cctx.delayed_expr) in
-	let force l = match List.filter_map (fun (_,r,_) -> r) l with
-		| [] -> None
-		| rl -> Some (fun () -> List.iter (fun r -> ignore(lazy_type r)) rl)
-	in
-	Option.may (add_program_sig_unit ctx.g) (force sigs);
-	Option.may (add_program_unit ctx.g) (force bodies)
+	let sigs,bodies = List.partition (fun (_,_,_,is_sig) -> is_sig) (List.rev cctx.delayed_expr) in
+	begin match List.filter_map (fun (_,_,r,_) -> r) sigs with
+		| [] -> ()
+		| rl -> add_program_sig_unit ctx.g cctx.tclass.cl_module (fun () -> List.iter (fun r -> ignore(lazy_type r)) rl)
+	end;
+	match List.filter_map (fun (_,cf,r,_) -> Option.map (fun r -> (cf,r)) r) bodies with
+	| [] ->
+		()
+	| l ->
+		(* when bodies are typed in parallel, each body is claimed by the domain typing it *)
+		add_program_body_unit ctx.g cctx.tclass.cl_module (fun () -> List.iter (fun (cf,r) ->
+			if !TypingLock.active then force_field_body cf else ignore(lazy_type r)
+		) l)
 
 let create_class_field cctx f  =
 	let cf = {(mk_field (fst f.cff_name) ~public:(is_public cctx f.cff_access None) t_dynamic f.cff_pos (pos f.cff_name)) with

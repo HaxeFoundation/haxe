@@ -1140,6 +1140,7 @@ let encode_meta ?(on_read=(fun () -> ())) ?(on_write=(fun () -> ())) m set =
 		);
 		"add", vfun3 (fun k vl p ->
 			on_write ();
+			!EvalValue.on_shared_state ();
 			let el = List.map decode_expr (decode_array vl) in
 			meta := (Meta.from_string (decode_string k), el, decode_pos p) :: !meta;
 			set (!meta);
@@ -1152,6 +1153,7 @@ let encode_meta ?(on_read=(fun () -> ())) ?(on_write=(fun () -> ())) m set =
 		);
 		"remove", vfun1 (fun k ->
 			on_write ();
+			!EvalValue.on_shared_state ();
 			let k = Meta.from_string (decode_string k) in
 			meta := List.filter (fun (m,_,_) -> m <> k) (!meta);
 			set (!meta);
@@ -1194,7 +1196,7 @@ and encode_type_params tl =
 and encode_tenum e =
 	encode_mtype (TEnumDecl e) [
 		"isExtern", vbool (has_enum_flag e EnExtern);
-		"exclude", vfun0 (fun() -> add_enum_flag e EnExcluded; vnull);
+		"exclude", vfun0 (fun() -> !EvalValue.on_shared_state (); add_enum_flag e EnExcluded; vnull);
 		"constructs", encode_string_map encode_efield e.e_constrs;
 		"names", encode_array (List.map encode_string e.e_names);
 	]
@@ -1206,7 +1208,7 @@ and encode_tabstract a =
 		begin match a.a_impl with
 		| Some c ->
 			c.cl_build_header ();
-			begin match c.cl_build() with
+			begin match (TAccess.build c) with
 			| Built -> ()
 			| _ -> !current_partially_built_class_read c
 			end
@@ -1309,7 +1311,7 @@ and encode_tclass c =
 	   class; its members do *)
 	protect_typing c.cl_build_header;
 	let build () =
-		match protect_typing (fun () -> c.cl_build()) with
+		match protect_typing (fun () -> TAccess.build c) with
 		| Built -> ()
 		| _ -> !current_partially_built_class_read c
 	in
@@ -1333,7 +1335,7 @@ and encode_tclass c =
 	encode_mtype ~meta (TClassDecl c) [
 		"kind", encode_class_kind c.cl_kind;
 		"isExtern", vbool (has_class_flag c CExtern);
-		"exclude", vfun0 (fun() -> add_class_flag c CExcluded; c.cl_init <- None; vnull);
+		"exclude", vfun0 (fun() -> !EvalValue.on_shared_state (); add_class_flag c CExcluded; c.cl_init <- None; vnull);
 		"isInterface", vbool (has_class_flag c CInterface);
 		"isFinal", vbool (has_class_flag c CFinal);
 		"isAbstract", vbool (has_class_flag c CAbstract);
@@ -2351,7 +2353,7 @@ let macro_api ccom get_api =
 			let rec loop t = match t with
 				| TInst(c,_) ->
 					c.cl_build_header ();
-					begin match c.cl_build() with
+					begin match (TAccess.build c) with
 					| Built -> ()
 					| _ -> !current_partially_built_class_read c
 					end;

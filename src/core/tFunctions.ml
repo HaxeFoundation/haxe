@@ -161,8 +161,8 @@ let mk_class m path pos name_pos =
 		cl_array_access = None;
 		cl_constructor = None;
 		cl_init = None;
-		cl_build = (fun() -> Built);
-		cl_build_header = (fun() -> ());
+		cl_build = TAccess.built;
+		cl_build_header = TAccess.header_done;
 		cl_header_meta = None;
 		cl_restore = (fun() -> ());
 		cl_descendants = [];
@@ -189,7 +189,8 @@ let module_extra file sign time kind added policy =
 		m_kind = kind;
 		m_cache_bound_objects = DynArray.create ();
 		m_features = Hashtbl.create 0;
-		m_complete = (fun () -> ());
+		m_complete = TAccess.module_complete;
+		m_ready = Atomic.make false;
 		m_check_policy = policy;
 	}
 
@@ -358,7 +359,7 @@ let rec type_usings mt =
 		own
 
 let add_descendant c descendant =
-	c.cl_descendants <- descendant :: c.cl_descendants
+	TypingLock.protect_leaf (fun () -> c.cl_descendants <- descendant :: c.cl_descendants)
 
 (* Wraps the forcing of a lazy type, for the dynamic extent of a computation
    of the current domain (see [Common.activate_message_capture]). *)
@@ -368,11 +369,66 @@ let lazy_force_hook : ((unit -> t) -> t) DomainLocal.t = DomainLocal.make (fun (
    (instrumentation of order-dependent typing, see WTypingOrder). *)
 let lazy_processing_read_hook : (tlazy ref -> unit) ref = ref (fun _ -> ())
 
+(* The lazy types being forced, with the domain forcing them. *)
+let forcing_lazies : (tlazy ref * Domain.id) list ref = ref []
+
+let lazy_owner f =
+	let rec loop = function
+		| [] -> None
+		| (f',d) :: l -> if f' == f then Some d else loop l
+	in
+	loop !forcing_lazies
+
+(* Forces a lazy type without claiming it: for a lazy that only the current
+   domain can force (a field body it claimed). *)
+let force_lazy_unlocked f =
+	match !f with
+	| LAvailable t | LProcessing t -> t
+	| LWait g -> (DomainLocal.get lazy_force_hook) g
+
+(* The forcing of a lazy type while typing on several domains: the domain that
+   claims it forces it, the others wait for it. *)
+let rec lazy_type_parallel f =
+	let me = Domain.self () in
+	let claim = Mutex.protect Claims.mutex (fun () ->
+		match lazy_owner f, !f with
+		| _, LAvailable t ->
+			`Done t
+		| Some d, LProcessing t when d <> me ->
+			`Wait (d,t)
+		| Some d, LWait _ when d <> me ->
+			(* the owner has not started it yet *)
+			`Wait (d,t_dynamic)
+		| _, LProcessing t ->
+			`Processing t
+		| _, LWait g ->
+			forcing_lazies := (f,me) :: !forcing_lazies;
+			`Force g
+	) in
+	match claim with
+	| `Done t ->
+		t
+	| `Processing t ->
+		!lazy_processing_read_hook f;
+		t
+	| `Force g ->
+		let finish () = Mutex.protect Claims.mutex (fun () ->
+			forcing_lazies := List.filter (fun (f',_) -> f' != f) !forcing_lazies;
+			Condition.broadcast Claims.done_
+		) in
+		Std.finally finish (DomainLocal.get lazy_force_hook) g
+	| `Wait (owner,t) ->
+		let waited = TypingLock.without (fun () -> Mutex.protect Claims.mutex (fun () ->
+			Claims.wait ~owner (fun () -> lazy_owner f = None)
+		)) in
+		if waited then lazy_type_parallel f else t
+
 let lazy_type f =
 	match !f with
 	| LAvailable t -> t
+	| _ when !TypingLock.active -> lazy_type_parallel f
 	| LProcessing t -> !lazy_processing_read_hook f; t
-	| LWait f -> (DomainLocal.get lazy_force_hook) f
+	| LWait g -> (DomainLocal.get lazy_force_hook) g
 
 (* Fields whose type is known from their declaration and whose body is not
    typed yet, with the function typing it. Their [cf_type] is the declared type
@@ -383,18 +439,54 @@ module PendingBodies = Hashtbl.Make(struct
 	let hash cf = Hashtbl.hash (cf.cf_name,cf.cf_pos.pmin)
 end)
 
-let pending_bodies : (unit -> unit) PendingBodies.t = PendingBodies.create 0
+(* The bodies of fields not typed yet: pending, or being typed by a domain.
+   Changed under [Claims.mutex]. *)
+type pending_body =
+	| BodyPending of (unit -> unit)
+	| BodyTyping of Domain.id
+
+let pending_bodies : pending_body PendingBodies.t = PendingBodies.create 0
 
 let set_pending_body cf f =
-	PendingBodies.replace pending_bodies cf f
+	Mutex.protect Claims.mutex (fun () -> PendingBodies.replace pending_bodies cf (BodyPending f))
 
-(* Types the body of field [cf] if it is still pending. *)
+(* The typing of the body of [cf] starts, whatever demanded it. *)
+let body_started cf =
+	Mutex.protect Claims.mutex (fun () ->
+		match PendingBodies.find_opt pending_bodies cf with
+		| Some (BodyPending _) -> PendingBodies.replace pending_bodies cf (BodyTyping (Domain.self ()))
+		| _ -> ()
+	)
+
+(* The typing of the body of [cf] by the current domain ended. *)
+let body_done cf =
+	Mutex.protect Claims.mutex (fun () ->
+		match PendingBodies.find_opt pending_bodies cf with
+		| Some (BodyTyping d) when d = Domain.self () ->
+			PendingBodies.remove pending_bodies cf;
+			Condition.broadcast Claims.done_
+		| _ -> ()
+	)
+
+(* Types the body of field [cf] if it is still pending, or waits for the domain
+   typing it. *)
 let force_field_body cf =
-	match PendingBodies.find_opt pending_bodies cf with
-	| Some f ->
-		PendingBodies.remove pending_bodies cf;
+	let claim = Mutex.protect Claims.mutex (fun () ->
+		match PendingBodies.find_opt pending_bodies cf with
+		| Some (BodyPending f) ->
+			PendingBodies.replace pending_bodies cf (BodyTyping (Domain.self ()));
+			`Type f
+		| Some (BodyTyping d) when d <> Domain.self () ->
+			`Wait d
+		| _ ->
+			`None
+	) in
+	match claim with
+	| `Type f ->
 		f ()
-	| None ->
+	| `Wait owner ->
+		Claims.wait_unlocked ~owner (fun () -> not (PendingBodies.mem pending_bodies cf))
+	| `None ->
 		match cf.cf_type with
 		| TLazy r ->
 			begin match !r with

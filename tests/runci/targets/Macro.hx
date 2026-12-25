@@ -7,6 +7,8 @@ class Macro {
 	static public function run(args:Array<String>) {
 		runCommand("haxe", ["compile-macro.hxml", "--hxb", "bin/hxb/eval.zip"].concat(args));
 		runCommand("haxe", ["compile-macro.hxml", "--hxb-lib", "bin/hxb/eval.zip"].concat(args));
+		// typing on one domain (parallel typing is the default)
+		runCommand("haxe", ["compile-macro.hxml", "-D", "parallel-typing=0"].concat(args));
 
 		haxelibInstallGit("Simn", "haxeserver");
 

@@ -41,9 +41,10 @@ let rec get_array_element ctx t p =
 		AGIndex,pt
 	| TDynamic None ->
 		AGDynamic,t_dynamic
-	| TInst({ cl_array_access = Some pt; cl_params = pl },tl) ->
-		AGIndex,apply_params pl tl pt
-	| TInst({ cl_super = Some (c,stl); cl_params = pl },tl) ->
+	| TInst({ cl_params = pl } as c,tl) when TAccess.Header.array_access c <> None ->
+		AGIndex,apply_params pl tl (Option.get (TAccess.Header.array_access c))
+	| TInst({ cl_params = pl } as c,tl) when TAccess.Header.super c <> None ->
+		let c,stl = Option.get (TAccess.Header.super c) in
 		let get,t = get_array_element ctx (TInst (c,stl)) p in
 		get,apply_params pl tl t
 	| TAbstract(a,tl) when Meta.has Meta.ArrayAccess a.a_meta && not (Meta.has Meta.CoreType a.a_meta) ->
@@ -104,8 +105,8 @@ let get_array_access ctx t p =
 		{ aa_type = pt; aa_get = AGIndex; aa_length = ALField }
 	| TDynamic None ->
 		{ aa_type = t_dynamic; aa_get = AGDynamic; aa_length = ALField }
-	| TInst({ cl_array_access = Some pt } as c,pl) when (try match follow (PMap.find "length" (TAccess.Members.fields c)).cf_type with TAbstract ({ a_path = [],"Int" },[]) -> true | _ -> false with Not_found -> false) ->
-		{ aa_type = apply_params c.cl_params pl pt; aa_get = AGIndex; aa_length = ALField }
+	| TInst(c,pl) when TAccess.Header.array_access c <> None && (try match follow (PMap.find "length" (TAccess.Members.fields c)).cf_type with TAbstract ({ a_path = [],"Int" },[]) -> true | _ -> false with Not_found -> false) ->
+		{ aa_type = apply_params c.cl_params pl (Option.get (TAccess.Header.array_access c)); aa_get = AGIndex; aa_length = ALField }
 	| TAbstract({a_impl = Some c} as a,tl) ->
 		let aa_length = get_abstract_length a c tl in
 		(try

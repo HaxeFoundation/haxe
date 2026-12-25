@@ -55,8 +55,11 @@ type typer_module = {
 	curmod : module_def;
 	import_resolution : resolution_list;
 	mutable own_resolution : resolution_list option;
-	mutable enum_with_type : module_type option;
 	mutable module_using : (tclass * pos) list;
+	(* `using` statements to resolve, newest first (see ImportHandling.init_using) *)
+	mutable pending_usings : (unit -> (tclass * pos) list) list;
+	(* the domains resolving them, in parallel typing *)
+	mutable usings_resolvers : Domain.id list;
 	mutable import_statements : import list;
 	mutable is_display_file : bool;
 }
@@ -101,15 +104,25 @@ type call_arg_context = {
 type program_stage = {
 	ps_units : (unit -> unit) Queue.t;
 	ps_late : (unit -> unit) Queue.t;
+	(* the units that can run in parallel, with their module: the units of a
+	   module run in order on one domain *)
+	ps_parallel : (module_def * (unit -> unit)) Queue.t;
+}
+
+(* The stages of [program], in [ProgramStage] order. *)
+type program_queues = {
+	pq_stages : program_stage array;
+	(* stages before this one have no unit left *)
+	mutable pq_min : int;
 }
 
 type typer_globals = {
-	(* the stages of [program], in [ProgramStage] order *)
-	program : program_stage array;
-	(* stages before this one have no unit left *)
-	mutable program_min_stage : int;
+	(* the stages of [program] *)
+	program : program_queues;
 	(* HAXE_TYPER_SHUFFLE=<seed> *)
 	typer_shuffle : Random.State.t option;
+	(* runs tasks on several domains, with -D parallel-typing *)
+	mutable run_parallel : (stage -> (unit -> unit) array -> unit) option;
 	retain_meta : bool;
 	mutable core_api : typer option;
 	mutable macros : ((unit -> unit) * typer) option;
@@ -269,7 +282,11 @@ module TyperManager = struct
 
 	let clone_for_field ctx cf params =
 		let f = create_ctx_f cf in
-		create ctx ctx.m ctx.c f ctx.e StageTypes params
+		(* a field has its own expression context: the monomorphs created for its
+		   arguments and return type are its own, also when fields are typed on
+		   several domains *)
+		let e = { ctx.e with monomorphs = [] } in
+		create ctx ctx.m ctx.c f e StageTypes params
 
 	let clone_for_enum_field ctx params =
 		let f = create_ctx_f null_field in
@@ -414,6 +431,13 @@ let make_static_field_access c cf t p =
 	let ethis = Texpr.Builder.make_static_this c p in
 	mk (TField (ethis,(FStatic (c,cf)))) t p
 
+(* The enum whose constructors are being resolved without qualification (the
+   expected type of an expression), for the dynamic extent of its typing in the
+   current domain: the fields of a module can be typed by several domains. *)
+let enum_with_types : (typer_module,module_type) DomainLocal.Scoped.t = DomainLocal.Scoped.create ()
+
+let enum_with_type ctx = DomainLocal.Scoped.find enum_with_types ctx.m
+
 (* The call arguments being typed, for the dynamic extent of their typing in the
    current domain. *)
 let call_arg_contexts : (typer_globals,call_arg_context) DomainLocal.Scoped.t = DomainLocal.Scoped.create ()
@@ -516,6 +540,12 @@ let is_gen_local v = match v.v_kind with
 let make_program_stage () = {
 	ps_units = Queue.create ();
 	ps_late = Queue.create ();
+	ps_parallel = Queue.create ();
+}
+
+let make_program_queues () = {
+	pq_stages = Array.init ProgramStage.stage_count (fun _ -> make_program_stage ());
+	pq_min = 0;
 }
 
 (* The types of the arguments of the methods as declared, by
@@ -555,20 +585,40 @@ let find_declared_args c name =
    any stage, including earlier ones, which then run first: [run_stages]
    always runs the earliest stage with units left. *)
 
+(* The queues of the stages are changed under this mutex while bodies are typed
+   in parallel, without the typing lock: units are added often. *)
+let program_mutex = Mutex.create ()
+
+let with_queues f = if !TypingLock.active then Mutex.protect program_mutex f else f ()
+
+(* The queues of the task of a parallel batch that the current domain runs: the
+   units added by a task are its own, they run as they would after it on one
+   domain (see [run_parallel_units]). *)
+let task_queues : (program_queues * program_queues) option DomainLocal.t = DomainLocal.make (fun () -> None)
+
+(* The queues units are added to and taken from: those of the current task for
+   the [program] of the batch (not for the one of the macro context). *)
+let current_queues g = match DomainLocal.get task_queues with
+	| Some (p,q) when p == g.program -> Some q
+	| _ -> None
+
+let with_program g f = match current_queues g with
+	| Some q -> f q
+	| None -> with_queues (fun () -> f g.program)
+
+let push_unit q i push =
+	push q.pq_stages.(i);
+	if i < q.pq_min then
+		q.pq_min <- i
+
 (* Adds a unit to stage [p]. *)
-let schedule g (p : stage) f =
-	let i = Obj.magic p in
-	Queue.push f g.program.(i).ps_units;
-	if i < g.program_min_stage then
-		g.program_min_stage <- i
+let schedule g (p : stage) f = with_program g @@ fun q ->
+	push_unit q (Obj.magic p) (fun s -> Queue.push f s.ps_units)
 
 (* Adds a late unit to stage [p]: it runs once the stage has no other unit
    left. *)
-let schedule_late g (p : stage) f =
-	let i = Obj.magic p in
-	Queue.push f g.program.(i).ps_late;
-	if i < g.program_min_stage then
-		g.program_min_stage <- i
+let schedule_late g (p : stage) f = with_program g @@ fun q ->
+	push_unit q (Obj.magic p) (fun s -> Queue.push f s.ps_late)
 
 (* HAXE_TYPER_SHUFFLE=<seed>: the units of a stage run in a random order, to
    check that typing does not depend on it *)
@@ -582,34 +632,130 @@ let pop_unit g q = match g.typer_shuffle with
 	| _ ->
 		Queue.pop q
 
-(* Runs the stages of [program] up to [p], until none of them has a unit
-   left. *)
-let run_stages g (p : stage) where =
-	let last = Obj.magic p in
-	let rec loop i =
-		if i <= last then begin
-			let s = g.program.(i) in
-			if not (Queue.is_empty s.ps_units) then begin
-				(pop_unit g s.ps_units) ();
-				loop g.program_min_stage
-			end else if not (Queue.is_empty s.ps_late) then begin
-				(* one at a time: the units it adds run before the next one *)
-				(Queue.pop s.ps_late) ();
-				loop g.program_min_stage
-			end else begin
-				(* Done with this stage (for now) *)
-				g.program_min_stage <- i + 1;
-				loop (i + 1)
-			end
+(* How many units the current domain is running: parallel units only start
+   from a domain that runs none, never in the middle of the typing of a unit. *)
+let unit_depth = DomainLocal.make (fun () -> 0)
+
+let in_unit f =
+	DomainLocal.set unit_depth (DomainLocal.get unit_depth + 1);
+	Std.finally (fun () -> DomainLocal.set unit_depth (DomainLocal.get unit_depth - 1)) f ()
+
+(* Groups the parallel units [units] by module, in the order of their first unit. *)
+let group_by_module units =
+	let groups = Hashtbl.create 0 in
+	let order = ref [] in
+	List.iter (fun (m,f) ->
+		match Hashtbl.find_opt groups m.m_id with
+		| Some l -> l := f :: !l
+		| None -> let l = ref [f] in Hashtbl.add groups m.m_id l; order := l :: !order
+	) units;
+	List.rev_map (fun l -> List.rev !l) !order
+
+(* Moves the units left in the queues of a task to [q], after those already there. *)
+let transfer_queues tq q =
+	Array.iteri (fun i ts ->
+		let s = q.pq_stages.(i) in
+		if not (Queue.is_empty ts.ps_units && Queue.is_empty ts.ps_late && Queue.is_empty ts.ps_parallel) then begin
+			Queue.transfer ts.ps_units s.ps_units;
+			Queue.transfer ts.ps_late s.ps_late;
+			Queue.transfer ts.ps_parallel s.ps_parallel;
+			if i < q.pq_min then q.pq_min <- i
 		end
+	) tq.pq_stages
+
+(* Runs the stages of [program] up to [p], until none of them has a unit left. *)
+let rec run_stages_upto g (p : stage) =
+	let last = Obj.magic p in
+	let rec loop () =
+		let next = with_program g (fun q ->
+			let rec find i =
+				if i > last then
+					`Done
+				else begin
+					let s = q.pq_stages.(i) in
+					if not (Queue.is_empty s.ps_units) then
+						`Run (pop_unit g s.ps_units)
+					else if not (Queue.is_empty s.ps_parallel) then
+						`Parallel (i,s)
+					else if not (Queue.is_empty s.ps_late) then
+						(* one at a time: the units it adds run before the next one *)
+						`Run (Queue.pop s.ps_late)
+					else begin
+						(* Done with this stage (for now) *)
+						q.pq_min <- i + 1;
+						find (i + 1)
+					end
+				end
+			in
+			find q.pq_min
+		) in
+		match next with
+		| `Run f ->
+			in_unit f;
+			loop ()
+		| `Parallel (i,s) ->
+			run_parallel_units g (Obj.magic i) s;
+			loop ()
+		| `Done ->
+			()
 	in
-	loop g.program_min_stage
+	(* units can run from a domain typing bodies in parallel *)
+	TypingLock.protect loop
+
+(* Runs the parallel units of a stage: the units of each module in order, the
+   modules on several domains when bodies are typed in parallel and no domain
+   is doing so already. A module is a task: the units it adds to earlier stages
+   run after each of its units, those it adds to other stages are added to
+   [program] once all the tasks are done, in the order of the tasks, as on one
+   domain. *)
+and run_parallel_units g stage s =
+	let units = with_program g (fun _ ->
+		let units = List.of_seq (Queue.to_seq s.ps_parallel) in
+		Queue.clear s.ps_parallel;
+		units
+	) in
+	let groups = Array.of_list (group_by_module units) in
+	match g.run_parallel with
+	| Some run when not !TypingLock.active && DomainLocal.get unit_depth = 0 && Array.length groups > 1 ->
+		let queues = Array.map (fun _ -> make_program_queues ()) groups in
+		let before = Obj.magic stage - 1 in
+		let task i () =
+			let q = queues.(i) in
+			DomainLocal.set task_queues (Some (g.program,q));
+			Std.finally (fun () -> DomainLocal.set task_queues None) (fun () ->
+				in_unit (fun () -> List.iter (fun f ->
+					f ();
+					if before >= 0 then run_stages_upto g (Obj.magic before)
+				) groups.(i))
+			) ()
+		in
+		TypingLock.active := true;
+		Std.finally (fun () ->
+			TypingLock.active := false;
+			Array.iter (fun tq -> transfer_queues tq g.program) queues
+		) (run stage) (Array.mapi (fun i _ -> task i) groups)
+	| _ ->
+		Array.iter (fun fl -> in_unit (fun () -> List.iter (fun f -> f ()) fl)) groups
+
+let run_stages g p _where = run_stages_upto g p
+
+(* Adds the typing of the bodies of the fields of a class of module [m] whose type
+   is declared to [program]: they can be typed in parallel with those of other
+   modules. *)
+let add_parallel_unit g stage m f =
+	match g.run_parallel with
+	| None ->
+		schedule g stage f
+	| Some _ ->
+		with_program g (fun q -> push_unit q (Obj.magic stage) (fun s -> Queue.push (m,f) s.ps_parallel))
+
+let add_program_body_unit g m f = add_parallel_unit g StageBodies m f
 
 (* Adds the typing of the fields of a class whose type is inferred from their
    body to [program]: all of them are typed before any field body whose type
    is declared, which then cannot change the type of another field. *)
-let add_program_sig_unit g f =
-	schedule g StageSigs f
+let add_program_sig_unit g m f =
+	add_parallel_unit g StageSigs m f
 
 (* Adds the typing of the bodies of a class, or another field typing unit, to
    [program]. *)
@@ -625,7 +771,9 @@ let add_program_check g f =
 	schedule g StageChecks f
 
 let enter_field_typing_pass g info =
-	run_stages g StageMembers info
+	(* nothing to do when the structure stages have no unit left (read without the lock) *)
+	if (match current_queues g with Some q -> q | None -> g.program).pq_min <= Obj.magic StageMembers then
+		run_stages g StageMembers info
 
 let make_lazy ctx t_proc f where =
 	let r = make_unforced_lazy t_proc f where in
@@ -873,7 +1021,7 @@ let make_stored_id_expr id p =
 
 let store_typed_expr com te p =
 	let id = get_next_stored_typed_expr_id() in
-	com.part_scope.stored_typed_exprs#add id te;
+	TypingLock.protect_leaf (fun () -> com.part_scope.stored_typed_exprs#add id te);
 	let eid = make_stored_id_expr id p in
 	id,((EMeta ((Meta.StoredTypedExpr,[],null_pos), eid)),p)
 
@@ -882,7 +1030,7 @@ let push_this ctx e = match e.eexpr with
 	(EConst (tconst_to_const ct),e.epos),fun () -> ()
 | _ ->
 	let id,er = store_typed_expr ctx.com e e.epos in
-	er,fun () -> ctx.com.part_scope.stored_typed_exprs#remove id
+	er,fun () -> TypingLock.protect_leaf (fun () -> ctx.com.part_scope.stored_typed_exprs#remove id)
 
 let create_deprecation_context ctx = {
 	(DeprecationCheck.create_context ctx.com) with
@@ -893,10 +1041,10 @@ let create_deprecation_context ctx = {
 
 let get_overloads (com : Common.context) c i =
 	try
-		com.overload_cache#find (c.cl_path,i)
+		TypingLock.protect_leaf (fun () -> com.overload_cache#find (c.cl_path,i))
 	with Not_found ->
 		let l = Overloads.collect_overloads (fun t -> t) c i in
-		com.overload_cache#add (c.cl_path,i) l;
+		TypingLock.protect_leaf (fun () -> com.overload_cache#add (c.cl_path,i) l);
 		l
 
 
