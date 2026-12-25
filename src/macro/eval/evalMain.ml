@@ -383,7 +383,15 @@ let value_signature v =
 	loop v;
 	Digest.string (Buffer.contents buf)
 
-let prepare_callback = EvalMisc.prepare_callback
+(* What a callback binds to the current module (a resource...) belongs to the
+   module that registered it. *)
+let prepare_callback v n =
+	let ctx = get_ctx() in
+	let f = EvalMisc.prepare_callback v n in
+	let m = (curapi ctx).MacroApi.current_module () in
+	(fun args ->
+		let restore_api = push_curapi ctx { (curapi ctx) with MacroApi.current_module = (fun () -> m) } in
+		Fun.protect ~finally:restore_api (fun () -> f args))
 
 let init ctx = ()
 
