@@ -229,6 +229,7 @@ let catch_exceptions ctx ?(final=(fun() -> ())) f p =
 			)
 		end
 	| MacroApi.Abort ->
+		eval.env <- env;
 		final();
 		None
 	| exc ->
