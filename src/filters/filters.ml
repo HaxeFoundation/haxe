@@ -236,7 +236,17 @@ let destruction (com : Common.context) scom ectx detail_times rename_locals_conf
 				| "no" -> DceNo
 				| _ -> failwith ("Unknown DCE mode " ^ dce_mode)
 			in
-			let is_std_file file = SourceScope.matcher com.class_paths file SourceScope.Std in
+			(* the scope is the one of the directory: looked up once for its files *)
+			let std_dirs = Hashtbl.create 0 in
+			let is_std_file file =
+				let dir = Filename.dirname file in
+				try
+					Hashtbl.find std_dirs dir
+				with Not_found ->
+					let b = SourceScope.matcher com.class_paths file SourceScope.Std in
+					Hashtbl.add std_dirs dir b;
+					b
+			in
 			let mscom = Option.map of_com (com.get_macros()) in
 			let main = com.main.main_expr in
 			let types = Dce.run pool scom mscom main dce_mode is_std_file all_types in
