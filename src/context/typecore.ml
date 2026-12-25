@@ -99,8 +99,8 @@ type call_arg_context = {
 (* A stage of [program]: its units, the last added first, then its late units
    (those that must run once the others are done), the first added first. *)
 type program_stage = {
-	mutable ps_units : (unit -> unit) list;
-	mutable ps_late : (unit -> unit) list;
+	ps_units : (unit -> unit) Queue.t;
+	ps_late : (unit -> unit) Queue.t;
 }
 
 type typer_globals = {
@@ -180,6 +180,7 @@ let stage_name = function
 	| StageModules -> "modules"
 	| StageTypes -> "types"
 	| StageMembers -> "members"
+	| StageSigs -> "sigs"
 	| StageBodies -> "bodies"
 	| StageConstraints -> "constraints"
 	| StageChecks -> "checks"
@@ -513,8 +514,8 @@ let is_gen_local v = match v.v_kind with
 		false
 
 let make_program_stage () = {
-	ps_units = [];
-	ps_late = [];
+	ps_units = Queue.create ();
+	ps_late = Queue.create ();
 }
 
 (* The types of the arguments of the methods as declared, by
@@ -549,15 +550,15 @@ let find_declared_args c name =
 (* [program] types the program by stages: the structure of modules and types
    ([StageModules], [StageTypes], [StageMembers]), the bodies of fields
    ([StageBodies]), the type parameter constraint checks ([StageConstraints]),
-   then the per-type checks and the forcing of lazy types ([StageChecks]). A
-   unit can add units to any stage, including earlier ones, which then run
-   first: [run_stages] always runs the earliest stage with units left. *)
+   then the per-type checks and the forcing of lazy types ([StageChecks]). Each
+   stage runs its units in the order they were added. A unit can add units to
+   any stage, including earlier ones, which then run first: [run_stages]
+   always runs the earliest stage with units left. *)
 
 (* Adds a unit to stage [p]. *)
 let schedule g (p : stage) f =
 	let i = Obj.magic p in
-	let s = g.program.(i) in
-	s.ps_units <- f :: s.ps_units;
+	Queue.push f g.program.(i).ps_units;
 	if i < g.program_min_stage then
 		g.program_min_stage <- i
 
@@ -565,10 +566,21 @@ let schedule g (p : stage) f =
    left. *)
 let schedule_late g (p : stage) f =
 	let i = Obj.magic p in
-	let s = g.program.(i) in
-	s.ps_late <- f :: s.ps_late;
+	Queue.push f g.program.(i).ps_late;
 	if i < g.program_min_stage then
 		g.program_min_stage <- i
+
+(* HAXE_TYPER_SHUFFLE=<seed>: the units of a stage run in a random order, to
+   check that typing does not depend on it *)
+let pop_unit g q = match g.typer_shuffle with
+	| Some st when Queue.length q > 1 ->
+		let l = List.of_seq (Queue.to_seq q) in
+		let n = Random.State.int st (List.length l) in
+		Queue.clear q;
+		List.iteri (fun i f -> if i <> n then Queue.push f q) l;
+		List.nth l n
+	| _ ->
+		Queue.pop q
 
 (* Runs the stages of [program] up to [p], until none of them has a unit
    left. *)
@@ -577,44 +589,27 @@ let run_stages g (p : stage) where =
 	let rec loop i =
 		if i <= last then begin
 			let s = g.program.(i) in
-			match s.ps_units,g.typer_shuffle with
-			| (_ :: _ :: _ as l),Some st ->
-				(* HAXE_TYPER_SHUFFLE=<seed>: the units of a stage run in a random
-				   order, to check that typing does not depend on it *)
-				let n = Random.State.int st (List.length l) in
-				let f = List.nth l n in
-				s.ps_units <- List.filteri (fun i _ -> i <> n) l;
-				f();
+			if not (Queue.is_empty s.ps_units) then begin
+				(pop_unit g s.ps_units) ();
 				loop g.program_min_stage
-			| [],Some _ when s.ps_late <> [] ->
-				(* the late units run one at a time, oldest first, so that the units
-				   they add still run before the next one *)
-				begin match List.rev s.ps_late with
-				| f :: l ->
-					s.ps_late <- List.rev l;
-					f();
-					loop g.program_min_stage
-				| [] ->
-					assert false
-				end
-			| f :: l,_ ->
-				s.ps_units <- l;
-				f();
+			end else if not (Queue.is_empty s.ps_late) then begin
+				(* one at a time: the units it adds run before the next one *)
+				(Queue.pop s.ps_late) ();
 				loop g.program_min_stage
-			| [],_ ->
-				begin match s.ps_late with
-				| _ :: _ ->
-					s.ps_units <- List.rev s.ps_late;
-					s.ps_late <- [];
-					loop g.program_min_stage
-				| [] ->
-					(* Done with this stage (for now) *)
-					g.program_min_stage <- i + 1;
-					loop (i + 1)
-				end
+			end else begin
+				(* Done with this stage (for now) *)
+				g.program_min_stage <- i + 1;
+				loop (i + 1)
+			end
 		end
 	in
 	loop g.program_min_stage
+
+(* Adds the typing of the fields of a class whose type is inferred from their
+   body to [program]: all of them are typed before any field body whose type
+   is declared, which then cannot change the type of another field. *)
+let add_program_sig_unit g f =
+	schedule g StageSigs f
 
 (* Adds the typing of the bodies of a class, or another field typing unit, to
    [program]. *)

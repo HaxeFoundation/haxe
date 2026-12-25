@@ -626,9 +626,16 @@ module TypeLevel = struct
 					let rec loop stack t =
 						match follow t with
 						| TAbstract(a,_) when not (Meta.has Meta.CoreType a.a_meta) ->
-							if List.memq a stack then
-								raise_typing_error "Abstract underlying type cannot be recursive" a.a_pos
-							else
+							if List.memq a stack then begin
+								(* reported on the first abstract of the cycle by position, whichever check finds it *)
+								let rec cycle acc = function
+									| a' :: l -> if a' == a then a' :: acc else cycle (a' :: acc) l
+									| [] -> acc
+								in
+								let key a = (a.a_pos.pfile,a.a_pos.pmin) in
+								let first = List.fold_left (fun a1 a2 -> if compare (key a2) (key a1) < 0 then a2 else a1) a (cycle [] stack) in
+								raise_typing_error "Abstract underlying type cannot be recursive" first.a_pos
+							end else
 								loop (a :: stack) a.a_this
 						| _ -> ()
 					in
