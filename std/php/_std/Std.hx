@@ -89,7 +89,7 @@ import php.Syntax;
 		}
 
 		if (isDigitCode(charCode)) {
-			return 0.0;
+			return result; // keeps the sign of -0
 		} else {
 			return Const.NAN;
 		}
