@@ -119,10 +119,11 @@ let s_comp = function
 	| CGte -> ">="
 	| CNeq -> "!="
 
+(* one type for each kind, in the order of hl_type_kind *)
 let core_types =
 	let vp = mk_virtual () in
 	let ep = { ename = ""; eid = 0; eglobal = None; efields = [||]; eparams = [||] } in
-	[HVoid;HUI8;HUI16;HI32;HI64;HF32;HF64;HBool;HBytes;HDyn;HFun ([],HVoid);HObj null_proto;HArray HDyn;HType;HRef HVoid;HVirtual vp;HDynObj;HAbstract ("",0);HEnum ep;HMethod ([],HVoid);HStruct null_proto]
+	[HVoid;HUI8;HUI16;HI32;HI64;HF32;HF64;HBool;HBytes;HDyn;HFun ([],HVoid);HObj null_proto;HArray HDyn;HType;HRef HVoid;HVirtual vp;HDynObj;HAbstract ("",0);HEnum ep;HNull HI32;HMethod ([],HVoid);HStruct null_proto;HPacked (HStruct null_proto);HGUID]
 
 let tname str =
 	let n = String.concat "__" (ExtString.String.nsplit str ".") in
