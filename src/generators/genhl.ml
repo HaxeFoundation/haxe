@@ -1857,13 +1857,6 @@ and get_access ctx e =
 				free ctx a;
 				let t = to_type ctx e.etype in
 				ACArray (a,t,i)
-			| TAbstract ({ a_path = ["hl"],"NativeArray" },[t]) ->
-				let t = to_type ctx t in
-				let a = eval_to ctx a (HArray t) in
-				hold ctx a;
-				let i = eval_to ctx i HI32 in
-				free ctx a;
-				ACArray (a,t,i)
 			| TAbstract (a,pl) ->
 				loop (Abstract.get_underlying_type a pl)
 			| _ ->
@@ -2428,15 +2421,6 @@ and eval_expr ctx e =
 			let et = (match follow e.etype with TAbstract ({ a_path = ["hl"],"NativeArray" },[t]) -> to_type ctx t | _ -> invalid()) in
 			let size = eval_to ctx esize HI32 in
 			alloc_array ctx size et
-		| "$amake", el ->
-			(* array of one element, zero initialized if there is no value *)
-			let et = (match follow e.etype with TAbstract ({ a_path = ["hl"],"NativeArray" },[t]) -> to_type ctx t | _ -> invalid()) in
-			let vl = List.map (fun e -> let r = eval_to ctx e et in hold ctx r; r) el in
-			let arr = alloc_array ctx (reg_int ctx 1) et in
-			hold ctx arr;
-			List.iteri (fun i r -> op ctx (OSetArray (arr,reg_int ctx i,r)); free ctx r) vl;
-			free ctx arr;
-			arr
 		| "$aget", [a; pos] ->
 			(*
 				read/write on arrays are unsafe : the type of NativeArray needs to be correcly set.
@@ -2474,7 +2458,7 @@ and eval_expr ctx e =
 			(match v.eexpr with
 			| TLocal v ->
 				let r = alloc_tmp ctx (to_type ctx e.etype) in
-				let rv = (match rtype ctx r with HRef t -> alloc_var ctx v false | _ -> invalid()) in
+				let rv = (match rtype ctx r with HRef _ -> eval_var ctx v | _ -> invalid()) in
 				hold ctx rv; (* infinite hold *)
 				op ctx (ORef (r,rv));
 				r
@@ -3283,7 +3267,7 @@ and eval_expr ctx e =
 		| ACArray (a,t,idx) ->
 			let tmp = alloc_tmp ctx t in
 			op ctx (OGetArray (tmp,a,idx));
-			cast_to ctx tmp (to_type ctx e.etype) e.epos
+			tmp
 		| _ ->
 			die "" __LOC__)
 	| TMeta (_,e) ->
@@ -3606,16 +3590,6 @@ and gen_assign_op ctx acc e1 f =
 		free ctx ra;
 		free ctx ridx;
 		r
-	| ACArray (ra,t,ridx) ->
-		hold ctx ra;
-		hold ctx ridx;
-		let r = alloc_tmp ctx t in
-		op ctx (OGetArray (r,ra,ridx));
-		let r = f r in
-		op ctx (OSetArray (ra,ridx,r));
-		free ctx ra;
-		free ctx ridx;
-		r
 	| ADynamic (eobj, fid) ->
 		let robj = eval_null_check ctx eobj in
 		hold ctx robj;
@@ -3628,7 +3602,7 @@ and gen_assign_op ctx acc e1 f =
 		free ctx robj;
 		op ctx (ODynSet (robj,fid,r));
 		r
-	| ANone | ALocal _ | AStaticFun _ | AInstanceFun _ | AInstanceProto _ | AVirtualMethod _ | AEnum _ ->
+	| ANone | ALocal _ | AStaticFun _ | AInstanceFun _ | AInstanceProto _ | AVirtualMethod _ | AEnum _ | ACArray _ ->
 		die "" __LOC__
 
 and build_capture_vars ctx f =

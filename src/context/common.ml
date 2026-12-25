@@ -220,7 +220,6 @@ type parser_state = {
 module LocalWrapper = struct
 	type t = <
 		captured_type : TType.t -> TType.t;
-		captured_ref_type : TType.t -> TType.t; (* when a reference to the variable is taken with $ref *)
 		mk_init : tvar -> tvar -> pos -> texpr;
 		mk_ref : tvar -> texpr option -> pos -> texpr;
 		mk_ref_access : texpr -> tvar -> texpr
@@ -228,9 +227,6 @@ module LocalWrapper = struct
 
 	let null_wrapper = object
 		method captured_type =
-			(fun t -> t)
-
-		method captured_ref_type =
 			(fun t -> t)
 
 		method mk_ref v ve p =

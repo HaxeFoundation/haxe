@@ -138,63 +138,16 @@ class TestHL extends Test {
 	}
 
 	public function testRefCaptured() {
-		// only read
 		var i = 10;
-		var get = () -> {
-			var r:hl.Ref<Int> = i;
-			r.get();
-		};
-		eq(10, get());
-
-		// modified by the closure
-		var i = 10;
-		var assign = () -> {
-			refTestAssign(i);
-			i;
-		};
-		eq(2, assign());
-		eq(2, i);
-
-		// modified after the closure is created
-		var i = 10;
-		var get = () -> i;
-		refTestAssign(i);
-		eq(2, get());
-
-		// also modified without a reference
-		var i = 10;
-		var incr = () -> i++;
-		incr();
-		refTestAssign(i);
-		eq(2, incr());
-		eq(3, i);
-
-		// one variable per iteration
-		var fl = [];
-		for (k in 0...2) {
-			var s = "" + k;
-			fl.push(() -> {
-				var r:hl.Ref<String> = s;
-				r.set(r.get() + "x");
-				s;
-			});
-		}
-		eq("0x", fl[0]());
-		eq("0xx", fl[0]());
-		eq("1x", fl[1]());
-
-		// types smaller than a pointer
-		var b = false;
-		var c:hl.UI8 = 254;
+		var x = 1.5;
+		var s = "foo";
 		var f = () -> {
-			var r:hl.Ref<Bool> = b;
-			r.set(!r.get());
-			var r:hl.Ref<hl.UI8> = c;
-			r.set(r.get() + 1);
+			var ri:hl.Ref<Int> = i;
+			var rx:hl.Ref<Float> = x;
+			var rs:hl.Ref<String> = s;
+			ri.get() + rx.get() + rs.get();
 		};
-		f();
-		t(b);
-		eq(255, (c : Int));
+		eq("11.5foo", f());
 	}
 
 	public function testRefTypes() {

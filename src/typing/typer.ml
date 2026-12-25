@@ -1299,8 +1299,8 @@ and type_local_function ctx_from kind f with_type want_coroutine p =
 			DisplayEmitter.display_variable ctx v v.v_pos;
 		let rec loop = function
 			| LocalUsage.Block f | LocalUsage.Loop f | LocalUsage.Function f -> f loop
-			| LocalUsage.Use v2 | LocalUsage.Assign v2 | LocalUsage.Ref v2 when v == v2 -> raise Exit
-			| LocalUsage.Use _ | LocalUsage.Assign _ | LocalUsage.Ref _ | LocalUsage.Declare _ -> ()
+			| LocalUsage.Use v2 | LocalUsage.Assign v2 when v == v2 -> raise Exit
+			| LocalUsage.Use _ | LocalUsage.Assign _ | LocalUsage.Declare _ -> ()
 		in
 		let is_rec = (try local_usage loop e; false with Exit -> true) in
 		let exprs =
