@@ -455,6 +455,10 @@ let run_safe_filters ectx com (scom : SafeCom.t) all_types_array new_types_array
 	] in
 
 	Parallel.run_with_pool pool_lazy (fun pool ->
+		if LateInline.enabled scom.defines scom.is_macro_context then begin
+			LateInline.clear ();
+			Parallel.ParallelArray.iter pool (SafeCom.run_expression_filters_safe scom detail_times ["late_inline",LateInline.run]) new_types_array;
+		end;
 		begin
 			let pool = if Common.defined com Define.EnableParallelAbstractCast then pool else None in
 			Parallel.ParallelArray.iter pool (SafeCom.run_expression_filters_safe scom detail_times filters_before_inlining) new_types_array;
