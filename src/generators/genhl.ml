@@ -3895,13 +3895,10 @@ let add_native ctx c f lib name =
 (* the functions having a [@:hlNoStore], see Hlescape *)
 let get_no_store com =
 	let ns = { Hlescape.ns_natives = Hashtbl.create 0; ns_functions = Hashtbl.create 0 } in
-	let add c static f names p =
-		let args = match follow f.cf_type with TFun (args,_) -> List.map (fun (n,_,_) -> n) args | _ -> abort "@:hlNoStore requires a function" p in
+	let add c static f names =
+		let args = match follow f.cf_type with TFun (args,_) -> List.map (fun (n,_,_) -> n) args | _ -> [] in
 		let args = if static then args else "this" :: args in
-		let names = List.map (function
-			| (EConst (Ident n),p) -> if not (List.mem n args) then abort ("Unknown argument " ^ n) p; n
-			| (_,p) -> abort "Argument name expected" p
-		) names in
+		let is_listed n = names = [] || List.exists (function (EConst (Ident n2),_) -> n = n2 | _ -> false) names in
 		let rec loop = function
 			| (Meta.HlNative,[(EConst(String(lib,_)),_);(EConst(String(name,_)),_)],_) :: _ -> ns.ns_natives, (lib,name)
 			| (Meta.HlNative,[(EConst(String(lib,_)),_)],_) :: _ -> ns.ns_natives, (lib,f.cf_name)
@@ -3910,11 +3907,11 @@ let get_no_store com =
 			| [] -> ns.ns_functions, (s_type_path c.cl_path,f.cf_name)
 		in
 		let h, key = loop f.cf_meta in
-		Hashtbl.replace h key (Array.of_list (List.map (fun n -> names = [] || List.mem n names) args))
+		Hashtbl.replace h key (Array.of_list (List.map is_listed args))
 	in
 	List.iter (function
 		| TClassDecl c ->
-			let check static f = List.iter (fun (m,names,p) -> if m = Meta.HlNoStore then add c static f names p) f.cf_meta in
+			let check static f = List.iter (fun (m,names,_) -> if m = Meta.HlNoStore then add c static f names) f.cf_meta in
 			List.iter (check true) c.cl_ordered_statics;
 			List.iter (check false) c.cl_ordered_fields;
 			Option.may (check false) c.cl_constructor
