@@ -4919,7 +4919,7 @@ let write_code ?timer ?pool ch code debug =
 			write_index b;
 			write_index c;
 			write_index d;
-		| OCallN (r,f,rl) | OCallClosure (r,f,rl) | OCallMethod (r,f,rl) | OCallThis (r,f,rl) | OMakeEnum (r,f,rl) ->
+		| OCallN (r,f,rl) | OCallClosure (r,f,rl) | OCallMethod (r,f,rl) | OCallThis (r,f,rl) | OMakeEnum (r,f,rl) | OStackAlloc (r,f,rl) ->
 			byte oid;
 			write_index r;
 			write_index f;
@@ -5467,7 +5467,13 @@ let generate_code ?(sequential=false) com =
 	let all = Array.of_list (class_objects @ [entry_object]) in
 	let code, gnames = link ctx all enum_objects entry in
 	t();
-	code, gnames
+	if ctx.optimize && ctx.hl2 && not (Gctx.raw_defined com "hl_no_stack_alloc") then begin
+		let t = timer ["generate";"hl";"escape"] in
+		let code = Parallel.run_with_pool com.pool (fun pool -> Hlescape.optimize pool code) in
+		t();
+		code, gnames
+	end else
+		code, gnames
 
 let make_context_sign com =
 	let mhash = Hashtbl.create 0 in

@@ -847,7 +847,7 @@ let interp ctx f args =
 	let rec loop() =
 		let op = Array.unsafe_get f.code (!pos) in
 		incr pos;
-		(match op with
+		(match heap_alloc f.regs op with
 		| OMov (a,b) -> set a (get b)
 		| OInt (r,i) -> set r (VInt ctx.code.ints.(i))
 		| OFloat (r,i) -> set r (VFloat (Array.unsafe_get ctx.code.floats i))
@@ -1161,6 +1161,8 @@ let interp ctx f args =
 			throw_msg ctx "Unsupported ASM"
 		| ONop _ | OPrefetch _ | OCatch _ ->
 			()
+		| OStackAlloc _ ->
+			Globals.die "" __LOC__
 		);
 		loop()
 	in
@@ -2268,7 +2270,7 @@ let check comerror code =
 		list_iteri reg targs;
 		Array.iteri (fun i op ->
 			pos := i;
-			match op with
+			match heap_alloc f.regs op with
 			| OMov (a,b) ->
 				reg b (rtype a)
 			| OInt (r,i) ->
@@ -2545,6 +2547,7 @@ let check comerror code =
 				(match code.globals.(g) with
 				| HObj p when (try snd (resolve_field p 0) = HType with Not_found -> false) -> ()
 				| t -> error ("OCatch global should be a type object and not " ^ tstr t))
+			| OStackAlloc _ -> Globals.die "" __LOC__
 		) f.code
 		(* TODO : check that all path correctly initialize NULL values and reach a return *)
 	in
@@ -2831,7 +2834,7 @@ let make_spec (code:code) (f:fundecl) =
 			r
 		in
 		for i = b.bstart to b.bend do
-			match op i with
+			match heap_alloc f.regs (op i) with
 			| OMov (d,r) -> args.(d) <- args.(r)
 			| OInt (d,i) -> args.(d) <- SInt code.ints.(i)
 			| OFloat (d,f) -> args.(d) <- SFloat code.floats.(f)
@@ -2940,6 +2943,7 @@ let make_spec (code:code) (f:fundecl) =
 			| OSetEnumField (e,fid,r) -> semit (SSetEnumField (args.(e),fid,args.(r)))
 			| OAssert _  -> ()
 			| ONop _ -> ()
+			| OStackAlloc _ -> Globals.die "" __LOC__
 		done;
 		Hashtbl.add block_args b.bstart args
 	in
