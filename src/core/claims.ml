@@ -328,6 +328,8 @@ type frame = {
 	fr_api : int;
 	(* whether it was checked, or started with the claim *)
 	mutable fr_checked : bool;
+	(* the modules missing when it started (see [missing]) *)
+	fr_missing : (unit -> bool) list;
 }
 
 exception Rerun of frame
@@ -337,6 +339,23 @@ let frames : frame list Domain.DLS.key = Domain.DLS.new_key (fun () -> [])
 (* Whether other domains changed what the macros share since [epoch]. *)
 let effects_since (e0,o0) =
 	Atomic.get effects_epoch - e0 > Domain.DLS.get own_effects - o0
+
+(* The modules looked up in vain by the speculation of the current domain,
+   latest first, each telling whether it exists now. *)
+let missing : (unit -> bool) list Domain.DLS.key = Domain.DLS.new_key (fun () -> [])
+
+let record_missing exists =
+	Domain.DLS.set missing (exists :: Domain.DLS.get missing)
+
+(* Whether a macro whose nested macros took the claim must run again: their
+   effects are not undone, and would happen twice. It only does if a module it
+   looked up in vain since it started ([old]) was defined meanwhile. *)
+let missing_defined old =
+	let rec loop l = l != old && (match l with
+		| [] -> false
+		| exists :: l -> exists () || loop l
+	) in
+	loop (Domain.DLS.get missing)
 
 (* how many frozen variables were read speculating, and how many macros ran
    again *)
@@ -406,13 +425,15 @@ let stop_reading () =
    [reason]: what the macro accesses, reported by --times. Stops the macro if
    its speculation was invalidated (it runs again, see [speculate]). *)
 let end_speculation ?(reason=(fun () -> "other")) () =
-	if Domain.DLS.get speculating then begin
+	let was_speculating = Domain.DLS.get speculating in
+	if was_speculating then begin
 		Domain.DLS.set speculating false;
 		if !TypingLock.active then begin
 			Domain.DLS.set speculation_claim (Some (take_macro_claim ~reason:("speculation ended: " ^ reason ()) ()));
 			(* the groups it read cannot change while it holds the claim *)
 			stop_reading ();
-			if effects_since (Domain.DLS.get speculation_epoch) then Domain.DLS.set invalidated true;
+			if effects_since (Domain.DLS.get speculation_epoch) && (Domain.DLS.get speculation_depth = 0 || missing_defined []) then
+				Domain.DLS.set invalidated true;
 			check_valid ()
 		end
 	end else if Domain.DLS.get speculation_claim <> None then
@@ -423,7 +444,7 @@ let end_speculation ?(reason=(fun () -> "other")) () =
 	if not (Domain.DLS.get speculating) then match Domain.DLS.get frames with
 		| fr :: _ when not fr.fr_checked && Domain.DLS.get api_depth = fr.fr_api ->
 			fr.fr_checked <- true;
-			if effects_since fr.fr_epoch then raise (Rerun fr)
+			if effects_since fr.fr_epoch && (was_speculating || missing_defined fr.fr_missing) then raise (Rerun fr)
 		| _ ->
 			()
 
@@ -438,6 +459,7 @@ let speculate b f =
 			fr_epoch = (Atomic.get effects_epoch,Domain.DLS.get own_effects);
 			fr_api = Domain.DLS.get api_depth;
 			fr_checked = not (Domain.DLS.get speculating);
+			fr_missing = Domain.DLS.get missing;
 		} in
 		Domain.DLS.set speculation_depth (depth + 1);
 		Domain.DLS.set frames (fr :: old_frames);
@@ -452,7 +474,7 @@ let speculate b f =
 				if fr.fr_checked || Domain.DLS.get speculating then v
 				else begin
 					fr.fr_checked <- true;
-					if effects_since fr.fr_epoch then rerun () else v
+					if effects_since fr.fr_epoch && missing_defined fr.fr_missing then rerun () else v
 				end
 			| exception (Rerun fr') when fr' == fr ->
 				rerun ()
@@ -469,6 +491,7 @@ let speculate b f =
 		Domain.DLS.set speculating true;
 		Domain.DLS.set speculation_claim None;
 		Domain.DLS.set invalidated false;
+		Domain.DLS.set missing [];
 		Domain.DLS.set speculation_epoch (Atomic.get effects_epoch,Domain.DLS.get own_effects);
 		let old_api = Domain.DLS.get speculation_api in
 		Domain.DLS.set speculation_api (Domain.DLS.get api_depth);
@@ -525,7 +548,7 @@ let lend_claim run_task f =
 let as_batch_task f =
 	let s = (Domain.DLS.get speculating,Domain.DLS.get speculation_claim,Domain.DLS.get current_reader,
 		Domain.DLS.get speculation_depth,Domain.DLS.get invalidated,Domain.DLS.get speculation_epoch,Domain.DLS.get in_batch) in
-	let s' = (Domain.DLS.get frames,Domain.DLS.get api_depth,Domain.DLS.get speculation_api) in
+	let s' = (Domain.DLS.get frames,Domain.DLS.get api_depth,Domain.DLS.get speculation_api,Domain.DLS.get missing) in
 	Domain.DLS.set frames [];
 	Domain.DLS.set api_depth 0;
 	Domain.DLS.set speculation_api 0;
@@ -544,10 +567,11 @@ let as_batch_task f =
 		Domain.DLS.set invalidated e;
 		Domain.DLS.set speculation_epoch f;
 		Domain.DLS.set in_batch g;
-		let (h,i,j) = s' in
+		let (h,i,j,k) = s' in
 		Domain.DLS.set frames h;
 		Domain.DLS.set api_depth i;
-		Domain.DLS.set speculation_api j
+		Domain.DLS.set speculation_api j;
+		Domain.DLS.set missing k
 	in
 	Std.finally restore f ()
 
