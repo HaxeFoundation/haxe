@@ -1301,7 +1301,10 @@ let make_types_idents htypes =
 		| DSimple (HNull t) ->
 			"t$nul_" ^ tstr t
 		| DSimple (HRef t) ->
-			"t$ref_" ^ (match make_desc t with DSimple _ -> tstr t | d -> desc_string d)
+			"t$ref_" ^ (match make_desc t with
+				| DSimple (HArray _ | HNull _ | HRef _) as d -> desc_string d
+				| DSimple _ -> tstr t
+				| d -> desc_string d)
 		| DSimple (HArray t) ->
 			"t$array_" ^ (desc_string (make_desc t))
 		| DSimple t ->

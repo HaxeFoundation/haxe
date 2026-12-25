@@ -197,6 +197,20 @@ class TestHL extends Test {
 		eq(255, (c : Int));
 	}
 
+	public function testRefTypes() {
+		var n:Null<Int> = null;
+		var r:hl.Ref<Null<Int>> = n;
+		eq(null, r.get());
+		r.set(5);
+		eq(5, n);
+
+		var i = 10;
+		var ri:hl.Ref<Int> = i;
+		var r = hl.Ref.make(ri);
+		r.get().set(2);
+		eq(2, i);
+	}
+
 	#if !hl_legacy32
 	public function testNumberCompare() {
 		var num = new Numbers(); // prevent @:analyzer(ignore)
