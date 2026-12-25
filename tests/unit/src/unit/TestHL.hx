@@ -137,6 +137,33 @@ class TestHL extends Test {
 		//eq(i, 20);
 	}
 
+	public function testRefCaptured() {
+		var i = 10;
+		var x = 1.5;
+		var s = "foo";
+		var f = () -> {
+			var ri:hl.Ref<Int> = i;
+			var rx:hl.Ref<Float> = x;
+			var rs:hl.Ref<String> = s;
+			ri.get() + rx.get() + rs.get();
+		};
+		eq("11.5foo", f());
+	}
+
+	public function testRefTypes() {
+		var n:Null<Int> = null;
+		var r:hl.Ref<Null<Int>> = n;
+		eq(null, r.get());
+		r.set(5);
+		eq(5, n);
+
+		var i = 10;
+		var ri:hl.Ref<Int> = i;
+		var r = hl.Ref.make(ri);
+		r.get().set(2);
+		eq(2, i);
+	}
+
 	public function testInfiniteConstants() {
 		var pos = 1e400;
 		var neg = -1e400;

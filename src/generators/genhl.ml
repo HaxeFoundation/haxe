@@ -2458,7 +2458,7 @@ and eval_expr ctx e =
 			(match v.eexpr with
 			| TLocal v ->
 				let r = alloc_tmp ctx (to_type ctx e.etype) in
-				let rv = (match rtype ctx r with HRef t -> alloc_var ctx v false | _ -> invalid()) in
+				let rv = (match rtype ctx r with HRef _ -> eval_var ctx v | _ -> invalid()) in
 				hold ctx rv; (* infinite hold *)
 				op ctx (ORef (r,rv));
 				r
