@@ -124,7 +124,30 @@ let record_type path node = if !enabled && DomainLocal.get current <> None then 
 		add (DKey(String.sub name (i + 1) (String.length name - i - 2),if kind = "Class" then "header" else "members"))
 	| _ ->
 		add (DType(path,node))
-let record_field c cf node = if !enabled && DomainLocal.get current <> None then add (DField(c,cf,node))
+(* A @:generic instance is not a module of the graph: a computation
+   reading it depends on its whole module. *)
+let record_generic_instance c = add (DKey(s_type_path c.cl_module.m_path,"generic"))
+let record_field c cf node = if !enabled && DomainLocal.get current <> None then match c.cl_kind with
+	| KGenericInstance _ -> record_generic_instance c
+	| _ -> add (DField(c,cf,node))
+(* An inline constructor is inlined after typing (InlineConstructors) with the
+   instance variables of its class and of the classes it extends, and their
+   initial values: what is inlined depends on them too. *)
+let record_inline_constructor c cf = if !enabled && DomainLocal.get current <> None then begin
+	record_field c cf "inline";
+	let rec loop c =
+		record_type c.cl_path "members";
+		(* an initial value may not be typed yet *)
+		List.iter (fun f -> match f.cf_kind with
+			| Var _ -> record_field c f "inline"
+			| _ -> ()
+		) c.cl_ordered_fields;
+		match c.cl_super with
+		| Some (c,_) -> loop c
+		| None -> ()
+	in
+	loop c
+end
 let record_lookup path = if !enabled && DomainLocal.get current <> None then add (DType(path,"lookup"))
 let record_absent path name static = if !enabled && DomainLocal.get current <> None then add (DAbsent(path,name,static))
 
@@ -205,6 +228,23 @@ let collect f =
 		f (),[]
 
 let replay deps = List.iter add deps
+
+(* What an expansion executes: the computation that runs a macro
+   depends on the code the macro context executed for it, not on the whole
+   module of the macro. Recorded once per expansion ([epoch], unique, 0 out of
+   an expansion) by each function: the body of a field ("exec", by its key),
+   the initializer of a class ("exec-init", by its path), the members of the
+   classes instantiated ("exec-members", by path: the methods an instance
+   dispatches to, the variables reflection lists). *)
+let exec_recorder key node =
+	(* made when the function is (the prototypes of the macro context outlive
+	   the compilations), whether recording is on or not *)
+	let last = ref 0 in
+	Some (fun epoch ->
+		if epoch <> 0 && epoch <> !last && !enabled then begin
+			last := epoch;
+			record key node
+		end)
 
 (* The static variable whose initializer runs (macro context): the identity
    of a [haxe.macro.TypeCache]. *)

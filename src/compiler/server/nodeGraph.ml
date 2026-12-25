@@ -13,8 +13,10 @@
 	it (early cutoff).
 
 	A computation that ran a macro also depends on every declaration of its
-	file, on its own module and on the module of the macro, in the macro
-	context (phase 7 traces macros precisely).
+	file, on its own module and on what the macro context executed for it: the
+	bodies of the functions, the members of the classes instantiated, checked
+	in the graph of the macro context (or, when it is not known, on the
+	module of the macro and its dependencies).
 
 	Nodes are records updated in place when their module is typed again, so
 	that edges refer to them directly: validating needs no lookup by key.
@@ -62,8 +64,13 @@ and edge =
 	(* a module that must not be typed again (it holds instances of @:generic
 	   methods made for the computation, or it ran macros) *)
 	| Module of path
-	(* the module of a macro that ran, in the macro context (its signature) *)
+	(* the module of a macro that ran, in the macro context (its signature):
+	   when what the expansion executed is not known *)
 	| MacroModule of string * path
+	(* a node of the macro context (its signature) and the fingerprint seen:
+	   the body of a function an expansion executed, the members of a class it
+	   instantiated *)
+	| MacroNode of string * node * int * int
 	(* the members of a class (its node) have no field of a name (a member,
 	   or a static): a field looked up and not found there *)
 	| Absent of node * string * bool
@@ -96,6 +103,8 @@ type graph = {
 	nodes : (string,node) Hashtbl.t;
 	module_nodes : (path,node list) Hashtbl.t;
 	files : (string,file) Hashtbl.t;
+	(* the file of each module stored *)
+	module_files : (path,file) Hashtbl.t;
 	lookups : (path,lookup) Hashtbl.t;
 	mutable step : int;
 	(* the nodes assumed to keep their fingerprint in the current compilation,
@@ -128,24 +137,35 @@ let known_changed : (string,TFingerprint.t option) Hashtbl.t = Hashtbl.create 0
 let absent_key n name static = n.n_key ^ "\t" ^ DepRecord.absent_node name static
 
 (* The number of attempts of the current compilation that failed an
-   assumption, and whether the next one makes none (a compilation that stopped
-   on an error, which a false assumption may have caused). *)
+   assumption. *)
 let attempts = ref 0
-let no_assumptions = ref false
+(* Whether the current attempt checked modules through the graph, and whether
+   the next one checks them through their module dependencies only: a
+   computation that the graph finds valid can fail when typed again, through
+   what it does not record (a build macro failing on a body of the class it
+   builds), and the cold compilation reports the errors of what reads it. *)
+let graph_used = ref false
+let modules_only = ref false
+(* A display request (--display) can send its result before typing is done:
+   it is not done again for its errors. *)
+let display_request = ref false
 
 let clear_current = ref (fun () -> ())
+let clear_macro_validation = ref (fun () -> ())
 
 (* The files of the lexer at the end of the previous compilation: a position
    in a file the lexer did not read again is still right. *)
 let lexer_files : (string,Lexer.lexer_file) Hashtbl.t = Hashtbl.create 0
 
 let end_compilation () =
+	!clear_macro_validation ();
 	DepRecord.reused := [];
 	!clear_current ();
 	Hashtbl.reset lexer_files;
 	ignore (ThreadSafeHashtbl.fold (fun file lf () -> Hashtbl.replace lexer_files file lf) Lexer.all_files ());
 	attempts := 0;
-	no_assumptions := false;
+	graph_used := false;
+	modules_only := false;
 	Hashtbl.reset known_changed
 
 let graphs : (string,graph) Hashtbl.t = Hashtbl.create 0
@@ -156,6 +176,7 @@ let get sign =
 			nodes = Hashtbl.create 0;
 			module_nodes = Hashtbl.create 0;
 			files = Hashtbl.create 0;
+			module_files = Hashtbl.create 0;
 			lookups = Hashtbl.create 0;
 			step = -1;
 			assumptions = [];
@@ -215,7 +236,7 @@ let producer_of g key =
 	| Some i ->
 		let k = String.sub key 0 i and node = String.sub key (i + 1) (String.length key - i - 1) in
 		match node with
-		| "inline" ->
+		| "inline" | "exec" ->
 			find [k ^ "\tbody";k ^ "\tsig"]
 		| "sig" ->
 			begin match String.rindex_opt k '(' with
@@ -238,6 +259,37 @@ let decl_table file decls =
 	let h = Hashtbl.create 0 in
 	List.iter (fun (name,node,fp) -> Hashtbl.replace h (name ^ "\t" ^ node) fp) (TypeloadParse.find_decl_fingerprints file decls);
 	h
+
+(* Whether this compilation found macro module [path] of the context of
+   signature [sign] valid, without typing it again (set by the validation). *)
+let macro_module_checked : (string -> path -> bool) ref = ref (fun _ _ -> false)
+
+(* Whether expression [e] (of the macro context) makes values holding its
+   positions: reified expressions ([$__mk_pos__]), [haxe.PosInfos]. *)
+let uses_macro_positions e =
+	let rec loop e = match e.eexpr with
+		| TIdent "$__mk_pos__" -> raise Exit
+		| TObjectDecl fl when List.exists (fun ((n,_,_),_) -> n = "lineNumber") fl -> raise Exit
+		| _ -> Type.iter loop e
+	in
+	try loop e; false with Exit -> true
+
+(* Whether node [n] of the graph of the macro context [sign] was found valid
+   by the validation of this compilation, with the fingerprint seen. *)
+(* The check of a node of the macro context not checked (or forgotten) by
+   the validation: set once the validation is defined. *)
+let check_macro_node : (string -> node -> int -> int -> bool) ref = ref (fun _ _ _ _ -> false)
+
+let macro_node_checked sign n a b =
+	match Hashtbl.find_opt graphs sign with
+	| None -> false
+	| Some g ->
+		same_fp n.n_fp a b &&
+		let p = if is_computation n then Some n else if n.n_by_known then n.n_by else None in
+		match p with
+		| Some p when is_computation p && p.n_step = g.step -> p.n_valid
+		| None when n.n_step = g.step -> n.n_valid
+		| _ -> !check_macro_node sign n a b
 
 (* Prepares the storage of the nodes of the modules of [com] that were typed in
    this compilation (the computations recorded by [DepRecord]). [resolve path]
@@ -263,6 +315,7 @@ let prepare_store com resolve decls_of is_typed =
 	let modules = Hashtbl.fold (fun path cl acc -> (com.module_lut#find path,cl) :: acc) typed [] in
 	DepRecord.last_typed := List.fold_left (fun acc (m,_) -> s_type_path m.m_path :: acc) !DepRecord.last_typed modules;
 	let t_fps = Timer.start_timer com.timer_ctx ["server";"query graph";"fingerprints"] in
+	List.iter (fun (m,_) -> TFingerprint.force_lazies m) modules;
 	(* the fingerprints of their nodes and declarations, in parallel: the
 	   types are only read once typing is done *)
 	let computed = Parallel.run_with_pool com.sctx.pool (fun pool ->
@@ -277,7 +330,9 @@ let prepare_store com resolve decls_of is_typed =
 					set "members" (TFingerprint.type_members mt)
 				| EntityKey.EField (c,cf) ->
 					set "sig" (TFingerprint.field_sig cf);
-					if TFingerprint.has_inline_body c cf then set "inline" (TFingerprint.field_inline_body cf)
+					if TFingerprint.has_inline_body c cf then set "inline" (TFingerprint.field_inline_body cf);
+					(* the code the expansions run *)
+					if com.is_macro_context then Option.may (fun e -> set "exec" (TFingerprint.with_state ~positions:false (fun h -> TFingerprint.add_expr h e))) cf.cf_expr
 				| EntityKey.EAnonField (_,cf) ->
 					set "sig" (TFingerprint.field_sig cf)
 				| EntityKey.EEnumField _ | EntityKey.ETypeParam _ ->
@@ -305,25 +360,83 @@ let prepare_store com resolve decls_of is_typed =
 				| TClassDecl c -> Hashtbl.replace classes (s_type_path c.cl_path ^ "\tmembers") c
 				| _ -> ()
 			) m.m_types) modules;
+			let absent_holds n name static =
+				match Hashtbl.find_opt classes n.n_key with
+				| Some c ->
+					if name = "new" && not static then
+						(* a constructor inherited from the parent (added after typing it) is what
+						   the computation found: the one of the parent *)
+						(match c.cl_constructor with None -> true | Some cf -> has_class_field_flag cf CfInheritedConstructor)
+					else not (PMap.mem name (if static then c.cl_statics else c.cl_fields))
+				| None ->
+					false
+			in
+			(* The fingerprint of a node after typing: the one computed if its module
+			   was typed again, else the one it had. *)
+			let fp_now n = if Hashtbl.mem typed_paths n.n_owner then Hashtbl.find_opt fps n.n_key else n.n_fp in
+			(* Whether computation [p] read the same as when it ran: what it computes,
+			   kept by a module not typed again, holds. The validation found it invalid
+			   on what it knew then (modules found changed later, assumptions); after
+			   typing, the fingerprints are known (a cycle reads the same). *)
+			let same_inputs_memo = Hashtbl.create 0 in
+			let rec same_inputs p =
+				match Hashtbl.find_opt same_inputs_memo p.n_key with
+				| Some b -> b
+				| None ->
+					Hashtbl.replace same_inputs_memo p.n_key true;
+					let edges = match p.n_edges with Some l -> l | None -> [||] in
+					let b = Array.for_all (fun e -> let r = (match e with
+						| Leaf (f,key,a,b) ->
+							f.f_step = g.step && (f.f_unchanged || same_fp (match f.f_current with Some h -> Hashtbl.find_opt h key | None -> None) a b)
+						| Lookup (l,seen) ->
+							l.l_step = g.step && l.l_current = seen
+						| Node (n,a,b) ->
+							same_fp (fp_now n) a b && (Hashtbl.mem typed_paths n.n_owner || same_produced n)
+						| Absent (n,name,static) ->
+							if Hashtbl.mem typed_paths n.n_owner then absent_holds n name static else same_produced n
+						| Module path ->
+							not (Hashtbl.mem typed_paths path)
+						| MacroModule (sign,path) ->
+							!macro_module_checked sign path
+						| MacroNode (sign,n,a,b) ->
+							macro_node_checked sign n a b
+					) in
+					if trace && not r then trace_line (Printf.sprintf "[graph] read changed by %s: %s" p.n_key (match e with Node (n,_,_) | MacroNode (_,n,_,_) | Absent (n,_,_) -> n.n_key | Leaf (_,k,_,_) -> k | _ -> "?"));
+					r) edges in
+					if trace && not b then trace_line (Printf.sprintf "[graph] read changed: %s" p.n_key);
+					Hashtbl.replace same_inputs_memo p.n_key b;
+					b
+			(* node [n] of a module not typed again keeps its fingerprint: it is
+			   the same value if what computes it read the same *)
+			and same_produced n =
+				let p = if n.n_by_known then n.n_by else producer_of g n.n_key in
+				match p with
+				| Some p when is_computation p -> same_inputs p
+				| _ -> true
+			in
 			List.filter_map (function
 				| ANode (n,seen) ->
 					let now = Hashtbl.find_opt fps n.n_key in
 					(* a node no module produces (no fingerprint before or after) keeps it *)
 					if (Hashtbl.mem typed_paths n.n_owner || seen = None) && now = seen then None
+					(* a node of a module that was not typed again (found valid before the
+					   computation of the node was found invalid) keeps its fingerprint if
+					   that computation read the same: depending on the order in which
+					   modules are checked (several domains load them in any order), this
+					   happens and compiling again would type more for nothing *)
+					else if not (Hashtbl.mem typed_paths n.n_owner) && n.n_fp = seen && same_produced n then None
 					else begin
 						if trace then trace_line (Printf.sprintf "[graph] assumption failed: %s (seen %s, now %s, owner %s typed %b)" n.n_key (match seen with Some fp -> TFingerprint.to_string fp | None -> "none") (match now with Some fp -> TFingerprint.to_string fp | None -> "none") (s_type_path n.n_owner) (Hashtbl.mem typed_paths n.n_owner));
 						Some (n.n_key,now)
 					end
 				| AAbsent (n,name,static) ->
-					match Hashtbl.find_opt classes n.n_key with
-					| Some c when (if name = "new" && not static then
-							(* a constructor inherited from the parent (added after typing it) is what
-							   the computation found: the one of the parent *)
-							(match c.cl_constructor with None -> true | Some cf -> has_class_field_flag cf CfInheritedConstructor)
-						else not (PMap.mem name (if static then c.cl_statics else c.cl_fields))) -> None
-					| _ ->
+					(* the members of a class not typed again keep their names if what
+					   computes them read the same *)
+					if absent_holds n name static || (not (Hashtbl.mem typed_paths n.n_owner) && same_produced n) then None
+					else begin
 						if trace then trace_line ("[graph] assumption failed: " ^ absent_key n name static);
 						Some (absent_key n name static,None)
+					end
 			) g.assumptions
 		end
 	in
@@ -361,6 +474,7 @@ let prepare_store com resolve decls_of is_typed =
 		Hashtbl.replace g.module_nodes m.m_path !nodes;
 		let f = file g file_path in
 		f.f_module <- m.m_path;
+		Hashtbl.replace g.module_files m.m_path f;
 		f.f_time <- m.m_extra.m_time;
 		f.f_decls <- decls;
 		f.f_step <- -1
@@ -373,6 +487,11 @@ let prepare_store com resolve decls_of is_typed =
 	List.iter (fun (_,cl) -> List.iter (fun c ->
 		match c.DepRecord.c_field with
 		| Some cf when (match cf.cf_kind with Method MethInline | Var { v_read = AccInline } -> true | _ -> false) && (match cf.cf_expr with Some e -> TFingerprint.uses_line_numbers e | None -> false) ->
+			Hashtbl.replace uses_position (c.c_key ^ "\t" ^ c.c_node) ()
+		(* in the macro context, the body of a function whose values hold its
+		   positions (reified expressions, PosInfos): the expansions running it
+		   read them *)
+		| Some cf when com.is_macro_context && c.c_node = "body" && (match cf.cf_expr with Some e -> uses_macro_positions e | None -> false) ->
 			Hashtbl.replace uses_position (c.c_key ^ "\t" ^ c.c_node) ()
 		| _ -> ()
 	) cl) modules;
@@ -392,6 +511,15 @@ let prepare_store com resolve decls_of is_typed =
 	let build_edges () =
 	(* each dependency read is converted once *)
 	let dep_nodes = DepRecord.DepTbl.create 0 in
+	(* the macro context: its graph, the module of a type *)
+	let mcom = match com.get_macros () with Some mcom -> mcom | None -> com in
+	let msign = CommonCache.get_cache_sign mcom in
+	let mgraph = get msign in
+	let macro_module ?(why="") tpath =
+		if trace && why <> "" then trace_line ("[graph] macro module of " ^ s_type_path tpath ^ ": " ^ why);
+		let mpath = try (mcom.module_lut#find_by_type tpath).m_path with Not_found -> tpath in
+		MacroModule (msign,mpath)
+	in
 	(* what their computations read *)
 	let resolve path = try Hashtbl.find lookups path with Not_found -> "" in
 	List.iter (fun (m,cl) ->
@@ -442,8 +570,13 @@ let prepare_store com resolve decls_of is_typed =
 			(* a macro can read every declaration of the file (build macros read
 			   the bodies of the fields), and what the module depends on besides
 			   code: the files the macros declared (registerModuleDependency) *)
-			let expansion = ref false in
-			DepRecord.iter_raw_deps (function DepRecord.DKey(_,"expansion") -> expansion := true | _ -> ()) c;
+			let expansion = ref false and executed = ref false in
+			DepRecord.iter_raw_deps (function
+				(* in the macro context, a macro is not run (macro-in-macro) *)
+				| DepRecord.DKey(_,"expansion") -> if not com.is_macro_context then expansion := true
+				| DepRecord.DKey(_,("exec" | "exec-members" | "exec-init")) -> executed := true
+				| _ -> ()
+			) c;
 			if !expansion then begin
 				edges := Module m.m_path :: !edges;
 				List.iter (fun e -> edges := e :: !edges) !all_decls
@@ -464,11 +597,35 @@ let prepare_store com resolve decls_of is_typed =
 					| "lookup" -> let path = path_of_key key in edges := Lookup (lookup g path,resolve path) :: !edges
 					| "generic" -> edges := Module (path_of_key key) :: !edges
 					| "expansion" ->
-						(* "macro pack.Type.field" *)
-						let tpath = path_of_key (match String.rindex_opt key '.' with Some j when String.length key > 6 -> String.sub key 6 (j - 6) | _ -> key) in
-						let mcom = match com.get_macros () with Some mcom -> mcom | None -> com in
-						let mpath = try (mcom.module_lut#find_by_type tpath).m_path with Not_found -> tpath in
-						edges := MacroModule (CommonCache.get_cache_sign mcom,mpath) :: !edges
+						(* "macro pack.Type.field": what it executed is known; a macro loaded
+						   and not run (the signature of a macro function) gives its
+						   signature *)
+						if not !executed && not com.is_macro_context then begin
+							let name = String.sub key 6 (String.length key - 6) in
+							let sig_node static = Hashtbl.find_opt mgraph.nodes (Printf.sprintf "%s (%s)\tsig" name (if static then "static" else "member")) in
+							edges := (match (match sig_node true with Some n -> Some n | None -> sig_node false) with
+								| Some n when n.n_fp <> None -> let a,b = fp_lanes n.n_fp in MacroNode (msign,n,a,b)
+								| _ -> macro_module ~why:("expansion " ^ key ^ " in " ^ self) (path_of_key (match String.rindex_opt key '.' with Some j when String.length key > 6 -> String.sub key 6 (j - 6) | _ -> key))
+							) :: !edges
+						end
+					| "exec" ->
+						(* "pack.Type.field (static)", "pack.Type (constructor)": its code,
+						   produced by its body (or its signature when its type is
+						   inferred) *)
+						edges := (match Hashtbl.find_opt mgraph.nodes (key ^ "\texec") with
+							| Some n when n.n_fp <> None -> let a,b = fp_lanes n.n_fp in MacroNode (msign,n,a,b)
+							| _ ->
+								let base = match String.rindex_opt key ' ' with Some j -> String.sub key 0 j | None -> key in
+								let tpath = if String.ends_with ~suffix:"(constructor)" key then base else match String.rindex_opt base '.' with Some j -> String.sub base 0 j | None -> base in
+								macro_module ~why:key (path_of_key tpath)
+						) :: !edges
+					| "exec-members" ->
+						edges := (match Hashtbl.find_opt mgraph.nodes (key ^ "\tmembers") with
+							| Some n when n.n_fp <> None -> let a,b = fp_lanes n.n_fp in MacroNode (msign,n,a,b)
+							| _ -> macro_module ~why:"members" (path_of_key key)
+						) :: !edges
+					| "exec-init" ->
+						edges := macro_module ~why:"init" (path_of_key key) :: !edges
 					| "signature" when key = "(defines)" -> DepRecord.DepTbl.add dep_nodes d None
 					| _ ->
 						let n = node g k in
@@ -497,6 +654,15 @@ type validation = {
 	(* whether a module checks as valid, in this context and in the macro context *)
 	v_module_valid : path -> bool;
 	v_macro_module_valid : string -> path -> bool;
+	(* the validation of the graph of the macro context of a signature *)
+	v_macro : string -> validation option;
+	(* whether a node without computation is valid when the declarations of
+	   its type did not change (the macro context, which is not typed again to
+	   check it) *)
+	v_untracked : bool;
+	(* whether a module still holds what its nodes were stored from (not
+	   invalidated by the server since) *)
+	v_owner_valid : path -> bool;
 	(* the computations found valid while the module being checked is not
 	   known to be valid (cycles): forgotten if it turns out invalid *)
 	mutable v_provisional : node list;
@@ -543,8 +709,28 @@ let s_edge v = function
 		"module " ^ s_type_path path
 	| MacroModule (_,path) ->
 		"macro module " ^ s_type_path path
+	| MacroNode (_,n,a,b) ->
+		Printf.sprintf "macro node %s (%s, now %s)" n.n_key (s_fp (if a = no_fp then None else Some (a,b))) (s_fp n.n_fp)
 	| Absent (n,name,static) ->
 		absent_key n name static
+
+(* What changed for an expansion: "executed pack.Type.field (static)" for the
+   code of a function, "macro pack.Type	members" for another node. *)
+let macro_reason n =
+	match String.index_opt n.n_key '\t' with
+	| Some i when String.sub n.n_key i (String.length n.n_key - i) = "\texec" -> "executed " ^ String.sub n.n_key 0 i
+	| _ -> "macro " ^ n.n_key
+
+(* The validation of the graph of the macro context of the current
+   compilation, once made (see [check_macro_node]). *)
+let macro_validation : (string * validation) option ref = ref None
+let () = clear_macro_validation := (fun () -> macro_validation := None)
+
+(* The computations found valid while one being checked was assumed valid:
+   checked again (it was not). *)
+let forget_provisional_nodes v =
+	List.iter (fun n -> n.n_step <- -1) v.v_provisional;
+	v.v_provisional <- []
 
 let rec valid_node v n =
 	if not n.n_by_known then begin
@@ -556,6 +742,7 @@ let rec valid_node v n =
 		valid_computation v p
 	| _ ->
 		if n.n_fp = None then true
+		else if v.v_untracked && untracked_unchanged v n then true
 		else begin
 			let b = v.v_module_valid n.n_owner in
 			if trace then trace_line (Printf.sprintf "[graph] %s: owner %s %s" n.n_key (s_type_path n.n_owner) (if b then "valid" else "changed"));
@@ -572,7 +759,11 @@ and valid_computation v n =
 		(* assumed valid while it is checked *)
 		n.n_step <- v.v_graph.step;
 		n.n_valid <- true;
-		let b = Array.for_all (valid_edge v) edges in
+		(* what does not lead to other computations of the graph first: a
+		   computation found changed by them is not assumed valid while the ones
+		   it reads are checked (a cycle back to it would find it valid) *)
+		let local = function Leaf _ | Lookup _ | MacroNode _ | MacroModule _ -> true | Node _ | Module _ | Absent _ -> false in
+		let b = Array.for_all (fun e -> not (local e) || valid_edge v e) edges && Array.for_all (fun e -> local e || valid_edge v e) edges in
 		n.n_valid <- b;
 		if b then v.v_provisional <- n :: v.v_provisional;
 		b
@@ -600,10 +791,26 @@ and valid_edge v e =
 			v.v_module_valid path
 		| MacroModule (sign,path) ->
 			v.v_macro_module_valid sign path
+		| MacroNode (sign,n,a,b) ->
+			begin match v.v_macro sign with
+			| Some vm ->
+				let failed = vm.v_failed in
+				vm.v_failed <- None;
+				let r = vm.v_owner_valid n.n_owner && valid_edge vm (Node (n,a,b)) in
+				(* what was found valid assuming a computation being checked was *)
+				if r then vm.v_provisional <- [] else forget_provisional_nodes vm;
+				if trace && not r then trace_line (Printf.sprintf "[graph] macro node %s invalid: %s" n.n_key (Option.default "?" vm.v_failed));
+				if not r && v.v_failed = None then v.v_failed <- Some (macro_reason n);
+				vm.v_failed <- failed;
+				r
+			| None ->
+				false
+			end
 		| Absent (n,name,static) ->
 			(Hashtbl.length known_changed = 0 || not (Hashtbl.mem known_changed (absent_key n name static))) &&
 			let failed = v.v_failed in
 			valid_node v n || (assume_absent v n name static && (v.v_failed <- failed; true))
+			|| (v.v_untracked && absent_in_decls v n name && (v.v_failed <- failed; true))
 	in
 	if not b then begin
 		if trace then trace_line ("[graph] changed: " ^ s_edge v e);
@@ -613,6 +820,7 @@ and valid_edge v e =
 			| Node (n,_,_) -> n.n_key
 			| Module path -> "module " ^ s_type_path path
 			| MacroModule (_,path) -> "macro module " ^ s_type_path path
+			| MacroNode (_,n,_,_) -> macro_reason n
 			| Absent (n,name,static) -> absent_key n name static)
 	end;
 	b
@@ -654,15 +862,89 @@ and declaration_changed v p =
 			| _ -> false
 		) edges
 
+(* A declaration that computation [p] read is gone (a field removed): what it
+   produces changes, it is not assumed to keep its fingerprint. *)
+and declaration_removed v p =
+	match p.n_edges with
+	| None -> false
+	| Some edges ->
+		Array.exists (function
+			| Leaf (f,key,a,_) when a <> no_fp && (String.ends_with ~suffix:"\tdecls" key || String.ends_with ~suffix:"\tdecl signature" key) ->
+				(match current_decls v f with Some h -> not (Hashtbl.mem h key) | None -> false)
+			| _ -> false
+		) edges
+
+(* A node that no computation produces (the header and the members of a type,
+   made from its declarations when its module is loaded): the declarations of
+   its type did not change, its positions in the file aside (lines added
+   before it). *)
+and untracked_unchanged v n =
+	(* [n_step] and [n_valid] memoize it: they are the ones of a computation otherwise *)
+	if n.n_step <> v.v_graph.step then begin
+		n.n_step <- v.v_graph.step;
+		n.n_valid <- untracked_decls_unchanged v n
+	end;
+	n.n_valid
+
+and untracked_decls_unchanged v n =
+	match Hashtbl.find_opt v.v_graph.module_files n.n_owner, String.index_opt n.n_key '\t' with
+	| Some f, Some i ->
+		let path = String.sub n.n_key 0 i in
+		let tname = match String.rindex_opt path '.' with Some j -> String.sub path (j + 1) (String.length path - j - 1) | None -> path in
+		begin match f.f_decls, current_decls v f with
+		| Some old, Some cur ->
+			let lt = String.length tname in
+			let relevant key =
+				String.length key > lt && String.sub key 0 lt = tname && (key.[lt] = '\t' || key.[lt] = '.')
+				&& not (String.ends_with ~suffix:"\tposition" key)
+			in
+			let included tbl tbl' = Hashtbl.fold (fun key fp ok -> ok && (not (relevant key) || Hashtbl.find_opt tbl' key = Some fp)) tbl true in
+			included old cur && included cur old
+		| _ ->
+			false
+		end
+	| _ ->
+		false
+
+(* The class of [n] (its members) has no declaration of a field [name] in its
+   file now (the macro context, where the classes are seldom built by macros:
+   an absence is checked on the declarations instead of typing again). *)
+and absent_in_decls v n name =
+	match Hashtbl.find_opt v.v_graph.module_files n.n_owner, String.index_opt n.n_key '\t' with
+	| Some f, Some i ->
+		let path = String.sub n.n_key 0 i in
+		let tname = match String.rindex_opt path '.' with Some j -> String.sub path (j + 1) (String.length path - j - 1) | None -> path in
+		begin match current_decls v f with
+		| Some cur -> Hashtbl.mem cur (tname ^ "\tdecls") && not (Hashtbl.mem cur (tname ^ "." ^ name ^ "\tdecls"))
+		| None -> false
+		end
+	| _ ->
+		false
+
 (* Early cutoff: node [n] keeps fingerprint [seen] if its computation, which
    is not valid, computes the same value again when its module is typed
-   again. This is checked after typing ([check_assumptions]). *)
+   again; or, for a node without computation, if the declarations of its type
+   did not change. This is checked after typing ([check_assumptions]). *)
 and assume v n seen =
-	v.v_assume && (match n.n_by with Some p -> is_computation p && not (is_members n && declaration_changed v p) | None -> false) && begin
+	v.v_assume && (match n.n_by with
+		| Some p -> is_computation p && not (is_members n && declaration_changed v p) && not (declaration_removed v p)
+		| None -> seen <> None && untracked_unchanged v n) && begin
 		if trace then trace_line ("[graph] assumed unchanged: " ^ n.n_key);
 		v.v_graph.assumptions <- ANode (n,seen) :: v.v_graph.assumptions;
 		true
 	end
+
+let () = check_macro_node := (fun sign n a b ->
+	match !macro_validation with
+	| Some (s,vm) when s = sign ->
+		let failed = vm.v_failed in
+		let r = vm.v_owner_valid n.n_owner && valid_edge vm (Node (n,a,b)) in
+		if r then vm.v_provisional <- [] else forget_provisional_nodes vm;
+		vm.v_failed <- failed;
+		r
+	| _ ->
+		false
+)
 
 (* The validation of the current compilation, with the signature of its
    context, for [reusable]. *)
@@ -697,7 +979,7 @@ let rec strictly_valid v memo n =
 			| Lookup (l,seen) -> current_lookup v l = seen
 			| Node (n',a,b) -> same_fp n'.n_fp a b && valid_produced n'
 			| Absent (n',_,_) -> valid_produced n'
-			| Module _ | MacroModule _ -> false) in
+			| Module _ | MacroModule _ | MacroNode _ -> false) in
 			if not r && trace then trace_line ("[reuse] " ^ n.n_key ^ ": " ^ s_edge v e);
 			r
 		) edges in
@@ -711,13 +993,13 @@ let reusable v memo n =
 	match n.n_edges with
 	| None -> None
 	| Some edges ->
-		if Array.exists (function Module _ | MacroModule _ -> true | _ -> false) edges then None else begin
+		if Array.exists (function Module _ | MacroModule _ | MacroNode _ -> true | _ -> false) edges then None else begin
 			if not (strictly_valid v memo n) then None else begin
 				let paths = Hashtbl.create 8 in
 				Array.iter (function
 					| Node (n',_,_) | Absent (n',_,_) -> if n'.n_owner <> n.n_owner then Hashtbl.replace paths n'.n_owner ()
 					| Lookup (l,seen) -> if seen <> "" then Hashtbl.replace paths l.l_path ()
-					| Leaf _ | Module _ | MacroModule _ -> ()
+					| Leaf _ | Module _ | MacroModule _ | MacroNode _ -> ()
 				) edges;
 				Some (Hashtbl.fold (fun p () acc -> p :: acc) paths [])
 			end

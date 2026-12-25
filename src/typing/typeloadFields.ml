@@ -1751,8 +1751,11 @@ let create_property (ctx,cctx,fctx) c f cf (get,set,t,eo) p =
 		if fctx.is_static then begin
 			let cf = PMap.find m c.cl_statics in
 			(cf.cf_type,cf) :: (List.map (fun cf -> cf.cf_type,cf) cf.cf_overloads)
-		end else
+		end else begin
+			(* records what is read of the class and the ones it extends *)
+			if !DepRecord.enabled then (try ignore(raw_class_field (fun f -> f.cf_type) c (extract_param_types c.cl_params) m) with Not_found -> ());
 			get_overloads ctx.com c m
+		end
 	in
 	if fctx.is_abstract_member then add_class_field_flag cf CfImpl;
 	let check_method m t is_getter =
@@ -1841,7 +1844,7 @@ let create_property (ctx,cctx,fctx) c f cf (get,set,t,eo) p =
 		with Not_found ->
 			()
 	in
-	let delay_check f = Queue.push f cctx.connections in
+	let delay_check f = Queue.push (DepRecord.capture f) cctx.connections in
 	let get = (match get with
 		| "null",_ -> AccNo
 		| "dynamic",_ -> AccCall
@@ -2213,5 +2216,5 @@ let init_class ctx_c cctx c p herits fields =
 	end;
 	if not has_struct_init then
 		(* add_constructor does not deal with overloads correctly *)
-		if not com.config.pf_overload then Queue.push (fun() -> TypeloadFunction.add_constructor ctx_c c cctx.force_constructor p) cctx.late_connections;
+		if not com.config.pf_overload then Queue.push (DepRecord.capture (fun() -> TypeloadFunction.add_constructor ctx_c c cctx.force_constructor p)) cctx.late_connections;
 	finalize_class ctx_c cctx
