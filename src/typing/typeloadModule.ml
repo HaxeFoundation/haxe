@@ -733,17 +733,79 @@ let type_types_into_module com g m tdecls p =
 	schedule ctx_m.g StageMembers (fun () -> ctx_m.m.import_resolution#resolve_lazies);
 	ctx_m
 
+(* The creation of the modules while typing on several domains. A module is
+   found by the lookups as soon as its creation starts, since the modules it
+   loads can refer to it. The creation holds the typing lock, but releases it
+   when it has to wait for another domain: the other domains then wait for the
+   end of the creation, the one of the outermost module of the same context,
+   instead of reading types that are not set up. *)
+module Creation = struct
+	(* the modules being created, with their domain, the order in which their
+	   creation started and whether a task of a batch does it (with
+	   [Claims.mutex]) *)
+	let creating : (module_def * (Domain.id * int * bool)) list ref = ref []
+	let seq = ref 0
+	(* the modules created by the outermost creation of the current domain (or
+	   of the task of a batch it runs) *)
+	let created : (context,module_def list ref * bool) DomainLocal.Scoped.t = DomainLocal.Scoped.create ()
+
+	let start m =
+		Mutex.protect Claims.mutex (fun () ->
+			incr seq;
+			creating := (m,(Domain.self (),!seq,Domain.DLS.get Claims.in_batch)) :: !creating
+		)
+
+	let finish l =
+		Mutex.protect Claims.mutex (fun () ->
+			creating := List.filter (fun (m,_) -> not (List.memq m l)) !creating;
+			Condition.broadcast Claims.done_
+		)
+
+	let run com m f =
+		if not !TypingLock.active then begin
+			f ();
+			Atomic.set m.m_extra.m_ready true
+		end else begin
+			start m;
+			match DomainLocal.Scoped.find created com with
+			| Some (l,in_batch) when in_batch = Domain.DLS.get Claims.in_batch ->
+				l := m :: !l;
+				f ()
+			| _ ->
+				let l = ref [m] in
+				let pop = DomainLocal.Scoped.push created com (l,Domain.DLS.get Claims.in_batch) in
+				Std.finally (fun () -> pop (); finish !l) (fun () ->
+					f ();
+					List.iter (fun m -> Atomic.set m.m_extra.m_ready true) !l
+				) ()
+		end
+
+	(* A task of a batch only waits for the other tasks: the domain that creates
+	   the module can be waiting for the batch. *)
+	let wait m =
+		if !TypingLock.active && not (Atomic.get m.m_extra.m_ready) then
+			match Mutex.protect Claims.mutex (fun () -> List.assq_opt m !creating) with
+			| Some (owner,seq,task) when owner <> Domain.self () && (task || not (Domain.DLS.get Claims.in_batch)) ->
+				TypingLock.without (fun () -> Mutex.protect Claims.mutex (fun () ->
+					if List.mem_assq m !creating then
+						ignore(Claims.wait ~kind:Claims.WaitClass ~seq ~owner (fun () -> not (List.mem_assq m !creating)))
+				))
+			| _ ->
+				()
+end
+
 (*
 	Creates a new module and types [tdecls] into it.
 *)
 let type_module com g mpath file ?(dont_check_path=false) ?(is_extern=false) tdecls p =
 	let m = ModuleLevel.make_module com g mpath file p in
-	com.module_lut#add m.m_path m;
-	let tdecls = ModuleLevel.handle_import_hx com g m tdecls p in
-	let ctx_m = type_types_into_module com g m tdecls p in
-	if is_extern then m.m_extra.m_kind <- MExtern else if not dont_check_path then Naming.check_module_path ctx_m.com m.m_path p;
-	incr com.request_scope.stats.s_modules_typed;
-	Atomic.set m.m_extra.m_ready true;
+	Creation.run com m (fun () ->
+		com.module_lut#add m.m_path m;
+		let tdecls = ModuleLevel.handle_import_hx com g m tdecls p in
+		let ctx_m = type_types_into_module com g m tdecls p in
+		if is_extern then m.m_extra.m_kind <- MExtern else if not dont_check_path then Naming.check_module_path ctx_m.com m.m_path p;
+		incr com.request_scope.stats.s_modules_typed
+	);
 	m
 
 class hxb_reader_api_typeload
@@ -840,7 +902,9 @@ and load_module' com g m p =
 	check_cancellation com;
 	try
 		(* Check current context *)
-		com.module_lut#find m
+		let m = com.module_lut#find m in
+		Creation.wait m;
+		m
 	with Not_found ->
 		(* Check cache *)
 		match !TypeloadCacheHook.type_module_hook com (schedule g) m p with
@@ -910,7 +974,7 @@ let load_module_now origin ctx m p =
 		(* parsed outside of the lock; the modules are created in no particular
 		   order, the types being ordered by module path afterwards *)
 		if !TypingLock.active && not (ctx.com.module_lut#mem m) then TypeloadParse.preparse ctx.com m p;
-		TypingLock.protect (fun () ->
+		TypingLock.protect ~site:"module" (fun () ->
 			let m2 = load_module' ctx.com ctx.g m p in
 			add_dependency ~skip_postprocess:true ctx.m.curmod m2 origin;
 			m2
@@ -922,8 +986,9 @@ let load_module ?(origin:module_dep_origin = MDepFromTyping) ctx m p =
 	try
 		load_module_now origin ctx m p
 	with Error { err_message = Module_not_found _ } when Claims.is_speculating () ->
-		(* a macro holding the claim of the macros may define it *)
-		Claims.end_speculation ();
-		load_module_now origin ctx m p
+		(* a macro holding the claim of the macros may define it: looked up again
+		   once it is done, the speculation goes on (most of these are lookups
+		   relative to the package, which find the module elsewhere) *)
+		Claims.with_macro_claim ~reason:"module not found" ~effects:false (fun () -> load_module_now origin ctx m p)
 
 ;;

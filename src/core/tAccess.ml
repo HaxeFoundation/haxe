@@ -15,7 +15,7 @@ let set_pending_usings (ti : tinfos) f =
 	let l = try Hashtbl.find pending_usings ti.mt_path with Not_found -> [] in
 	Hashtbl.replace pending_usings ti.mt_path ((ti,f) :: l)
 
-let force_usings (ti : tinfos) = if Hashtbl.length pending_usings > 0 then TypingLock.protect @@ fun () ->
+let force_usings (ti : tinfos) = if Hashtbl.length pending_usings > 0 then TypingLock.protect ~site:"usings" @@ fun () ->
 	match Hashtbl.find_opt pending_usings ti.mt_path with
 	| None ->
 		()
@@ -38,7 +38,7 @@ let module_complete () = ()
    them meanwhile. *)
 let complete_module m =
 	if m.m_extra.m_complete != module_complete then
-		TypingLock.protect (fun () -> m.m_extra.m_complete ())
+		TypingLock.protect ~site:"complete module" (fun () -> m.m_extra.m_complete ())
 
 (* While typing on several domains, classes are built under the typing lock:
    building them in parallel made build cycles split between domains, whose
@@ -99,7 +99,8 @@ let with_unlocked_claim ~is_done c f =
 		| `Run ->
 			f ()
 		| `Claimed ->
-			Std.finally (fun () -> build_done c) f ()
+			TypingTrace.event (fun () -> "build " ^ Globals.s_type_path c.cl_path);
+			Std.finally (fun () -> TypingTrace.event (fun () -> "built " ^ Globals.s_type_path c.cl_path); build_done c) f ()
 		| `Wait (owner,seq) ->
 			let built = TypingLock.without (fun () -> Mutex.protect Claims.mutex (fun () ->
 				Claims.wait ~kind:Claims.WaitClass ~seq ~owner (fun () -> is_done () || builder_of c = None)

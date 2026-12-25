@@ -258,9 +258,15 @@ let run_parallel_tasks com n stage tasks =
 	let timer_ctx = com.timer_ctx in
 	let lock = TypingLock.lock in
 	let waited0 = lock.waited and waits0 = lock.waits in
+	let held0 = ReentrantLock.held lock and claim_held0 = Claims.held () in
 	let spec0 = Atomic.get Claims.speculations and spec_done0 = Atomic.get Claims.speculations_done in
 	let claims0 = Array.copy Claims.waited and nclaims0 = Array.copy Claims.waits and breaks0 = Array.copy Claims.breaks in
+	(* no macro runs between the batches *)
+	MacroContext.Interp.freeze_persistent ();
+	let frozen0 = Atomic.get Claims.frozen_reads and reruns0 = Atomic.get Claims.reruns in
 	Claims.start_tasks (Array.length tasks);
+	TypingTrace.event (fun () -> Printf.sprintf "batch %s %d" (ProgramStage.stage_name stage) (Array.length tasks));
+	let stage_name = ProgramStage.stage_name stage ^ ": " in
 	Timer.time timer_ctx ["typing";"parallel";ProgramStage.stage_name stage] (fun () ->
 		Parallel.run_with_pool com.sctx.pool (fun pool ->
 			(* the first [n] domains of the pool to start take the tasks *)
@@ -270,7 +276,9 @@ let run_parallel_tasks com n stage tasks =
 					| None ->
 						()
 					| Some i ->
+						TypingTrace.event (fun () -> "task " ^ string_of_int i);
 						(try tasks.(i) () with exc -> results.(i) <- Some (exc,Printexc.get_raw_backtrace ()));
+						TypingTrace.event (fun () -> "task done " ^ string_of_int i);
 						loop ()
 				in
 				if Atomic.fetch_and_add started 1 < n then loop ()
@@ -282,8 +290,86 @@ let run_parallel_tasks com n stage tasks =
 		Timer.add_extra timer_ctx ("wait: " ^ name) (Claims.waited.(k) -. claims0.(k)) (Claims.waits.(k) - nclaims0.(k));
 		Timer.add_extra timer_ctx ("cycles broken: " ^ name) 0. (Claims.breaks.(k) - breaks0.(k))
 	) Claims.kind_names;
-	Timer.add_extra timer_ctx "macros speculating" 0. (Atomic.get Claims.speculations - spec0);
-	Timer.add_extra timer_ctx "macros speculating, done so" 0. (Atomic.get Claims.speculations_done - spec_done0);
+	(* how long the typing lock and the claim of the macros were held, by
+	   what they were taken for *)
+	let report what l0 l n =
+		let total = ref 0. in
+		List.iter (fun (site,d) ->
+			let d0 = try List.assoc site l0 with Not_found -> 0. in
+			if d -. d0 > 0. then begin
+				total := !total +. d -. d0;
+				Timer.add_extra timer_ctx ("held: " ^ what ^ ": " ^ site) (d -. d0) (n site)
+			end
+		) l;
+		Timer.add_extra timer_ctx ("held: " ^ what) !total 0
+	in
+	report "typing lock" held0 (ReentrantLock.held lock) (fun _ -> 0);
+	let claim_held = Claims.held () in
+	report "macros" (List.map (fun (r,(d,_)) -> r,d) claim_held0) (List.map (fun (r,(d,_)) -> r,d) claim_held) (fun r ->
+		(try snd (List.assoc r claim_held) with Not_found -> 0) - (try snd (List.assoc r claim_held0) with Not_found -> 0));
+	Timer.add_extra timer_ctx (stage_name ^ "macros speculating") 0. (Atomic.get Claims.speculations - spec0);
+	Timer.add_extra timer_ctx (stage_name ^ "macros speculating, done so") 0. (Atomic.get Claims.speculations_done - spec_done0);
+	Timer.add_extra timer_ctx (stage_name ^ "macros speculating, frozen variables read") 0. (Atomic.get Claims.frozen_reads - frozen0);
+	Timer.add_extra timer_ctx (stage_name ^ "macros run again") 0. (Atomic.get Claims.reruns - reruns0);
+	TypingTrace.event (fun () -> "batch done");
+	TypingTrace.flush ();
+	Array.iter (function
+		| Some (exc,bt) -> Printexc.raise_with_backtrace exc bt
+		| None -> ()
+	) results
+
+(* Runs the typing tasks of a batch of the macro context (the modules a macro
+   load brings, see [Typecore.run_parallel_units]): the domain loading the
+   macro, the domains of the pool with nothing to do and the domains waiting
+   for the claim of the macros take the tasks in their order
+   ([Claims.lend_claim]). The exception of the first failed task (in task
+   order) is raised once all are done. *)
+let run_macro_tasks com stage tasks =
+	let n = Array.length tasks in
+	let results = Array.make n None in
+	let next = Atomic.make 0 and finished = Atomic.make 0 in
+	let run i =
+		(* what the domain was doing is suspended: its own task, if any, and
+		   the units it runs *)
+		let queues = DomainLocal.get task_queues and depth = DomainLocal.get unit_depth and mdepth = DomainLocal.get macro_unit_depth in
+		DomainLocal.set unit_depth 0;
+		DomainLocal.set macro_unit_depth 0;
+		Claims.as_batch_task (fun () ->
+			try tasks.(i) () with exc -> results.(i) <- Some (exc,Printexc.get_raw_backtrace ())
+		);
+		DomainLocal.set task_queues queues;
+		DomainLocal.set unit_depth depth;
+		DomainLocal.set macro_unit_depth mdepth;
+		Atomic.incr finished;
+		Claims.notify_done ()
+	in
+	let run_next () =
+		let i = Atomic.fetch_and_add next 1 in
+		if i < n then (run i; true) else false
+	in
+	let rec pull () = if run_next () then pull () in
+	Timer.time com.timer_ctx ["macro";"typing";"in parallel"] (fun () ->
+		(* the typing lock is only released to wait: the tasks need it *)
+		TypingLock.without (fun () ->
+			Claims.lend_claim run_next (fun () ->
+				(* the domains of the pool with nothing to do take tasks too. The
+				   domain loading the macro never waits for them through the
+				   pool (Task.await): it could go on on another domain, whose
+				   domain-local state is not its own *)
+				let pool = Parallel.ManagedPool.acquire com.sctx.pool in
+				let start_pullers () =
+					for _ = 1 to min (n - 1) (Domainslib.Task.get_num_domains pool) do
+						ignore (Domainslib.Task.async pool pull)
+					done;
+					pull ()
+				in
+				if !macro_batch_in_pool then start_pullers ()
+				else Domainslib.Task.run pool start_pullers;
+				(* tasks taken by the domains waiting for the claim *)
+				Claims.wait_done (fun () -> Atomic.get finished = n)
+			)
+		)
+	) ();
 	Array.iter (function
 		| Some (exc,bt) -> Printexc.raise_with_backtrace exc bt
 		| None -> ()
@@ -303,10 +389,11 @@ let create com macros =
 				| Some seed -> Some (Random.State.make [|Hashtbl.hash seed|]));
 			(* with -D fail-fast, the first error stops typing: sequential *)
 			(* on by default, off with -D parallel-typing=0 (see [typing_domains]) *)
-			run_parallel = (let n = typing_domains com in if Parallel.is_enabled () && n > 1 && not com.is_macro_context && com.display.dms_kind = DMNone && not (Common.fail_fast com) then
-				Some (run_parallel_tasks com n)
+			run_parallel = (let n = typing_domains com in if Parallel.is_enabled () && n > 1 && com.display.dms_kind = DMNone && not (Common.fail_fast com) then
+				Some (if com.is_macro_context then run_macro_tasks com else run_parallel_tasks com n)
 			else
 				None);
+			nested_parallel = com.is_macro_context;
 			retain_meta = Common.defined com Define.RetainUntypedMeta;
 			global_using = [];
 			complete = false;
@@ -316,27 +403,37 @@ let create com macros =
 			t_dynamic_def = t_dynamic;
 			continuation_api = None;
 			do_macro = (fun ctx mode cpath f el p ->
-				(* an expression or build macro runs without the claim of the
-				   macros until its first access to what the macros share
-				   (Claims.speculating) *)
-				(* expansions are not fingerprinted yet (phase 7): a node that expands a macro depends on it *)
+				(* a macro runs without the claim of the macros until its first
+				   access to what the macros share (Claims.speculating) *)
+				(* expansions are not fingerprinted yet: a node that expands a macro depends on it *)
 				if !DepRecord.enabled then DepRecord.record ("macro " ^ s_type_path cpath ^ "." ^ f) "expansion";
-				let speculate = (mode = MExpr || mode = MBuild) && !TypingLock.active in
-				(* its first call loads it with the claim: loading types its module
-				   and initializes its classes, which the macros share *)
-				if speculate && not (MacroContext.is_macro_loaded ctx cpath f) then
-					Claims.with_macro_claim (fun () -> TypingLock.protect (fun () ->
-						MacroContext.Interp.ensure_thread_eval ();
-						ignore (MacroContext.load_macro' ctx false cpath f p)
-					));
-				let run () = TypingLock.protect (fun () ->
-					if !TypingLock.active then MacroContext.Interp.ensure_thread_eval ();
-					Claims.speculate speculate (fun () -> MacroContext.type_macro ctx mode cpath f el p)
-				) in
-				(* a speculating macro touches nothing the macros share until it takes
-				   the claim of the macros: it runs on several domains at once
-				   (docs/incremental-compilation.md, §4b) *)
-				if speculate then run () else Claims.with_macro_claim run
+				TypingTrace.event (fun () -> "macro " ^ s_type_path cpath ^ "." ^ f);
+				Std.finally (fun () -> TypingTrace.event (fun () -> "macro done")) (fun () ->
+				(* a generic build macro too: one that defines the type it gives
+				   after not finding it, as another one may have meanwhile, runs
+				   again with the claim (see [Claims.speculate]); nested in a
+				   speculating macro (forced by its typing), it runs again alone
+				   (see [Claims.frame]) *)
+				let speculate = mode <> MDisplay && !TypingLock.active in
+				if speculate then begin
+					(* without the typing lock: what the call types in the macro
+					   context is typed with the claim of the macros (loading the
+					   macro, which its first call does, and typing arguments that
+					   are not only expressions, see [MacroContext.type_macro]), and
+					   a speculating macro touches nothing the macros share until
+					   it takes the claim: it runs on several domains at once *)
+					MacroContext.Interp.ensure_thread_eval ();
+					(* its first call loads it with the claim, before speculating *)
+					if not (MacroContext.is_macro_loaded ctx cpath f) then
+						Claims.with_macro_claim ~reason:"macro load" (fun () -> ignore (MacroContext.load_macro' ctx false cpath f p));
+					Claims.speculate true (fun () -> MacroContext.type_macro ctx mode cpath f el p)
+				end else
+					(* nested in a speculation if any *)
+					Claims.speculate false (fun () -> Claims.with_macro_claim (fun () -> TypingLock.protect ~site:"macro" (fun () ->
+						if !TypingLock.active then MacroContext.Interp.ensure_thread_eval ();
+						MacroContext.type_macro ctx mode cpath f el p
+					)))
+				) ()
 			);
 			do_load_macro = MacroContext.load_macro';
 			do_load_module = TypeloadModule.load_module;

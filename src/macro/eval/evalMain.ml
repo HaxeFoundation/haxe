@@ -124,6 +124,7 @@ let create com api is_macro args =
 		toplevel = 	vobject {
 			ofields = [||];
 			oproto = OProto (fake_proto fake_proto_cache key_eval_toplevel);
+			omark = 0;
 		};
 		eval = Thread_local_storage.create ();
 		evals = evals;
@@ -384,8 +385,6 @@ let value_signature v =
 	loop v;
 	Digest.string (Buffer.contents buf)
 
-let () = EvalValue.value_signature := value_signature
-
 let prepare_callback = EvalMisc.prepare_callback
 
 let init ctx = ()
@@ -412,28 +411,37 @@ let speculative_api = [
 ]
 
 (* The functions of the API that read nothing of the compilation (their
-   arguments, the position of the running expansion, a flag): they run
-   without the typing lock. They are called very often (SpaceCraft: 150000
-   calls), and taking the lock for each made the macros, which are the
-   critical path of typing, wait for the domains typing bodies. *)
+   arguments, the position of the running expansion, a flag), or only read it
+   as the domains typing bodies do without the typing lock (parsing, following
+   and printing types, the defines, the typing state of the expansion's own
+   context): they run without the typing lock. They are called very often
+   (SpaceCraft: 150000 calls), and taking the lock for each made the macros,
+   which are the critical path of typing, wait for the domains typing bodies. *)
 let lock_free_api = [
 	"init_macros_done"; "make_expr"; "current_pos"; "get_pos_infos"; "make_position";
+	"do_parse"; "signature"; "to_complex_type"; "s_type"; "s_expr"; "follow"; "follow_with_abstracts";
+	"defined"; "defined_value"; "get_local_type"; "get_local_module"; "get_local_method";
+	"get_expected_type"; "get_call_arguments"; "get_local_using"; "get_local_imports"; "local_vars";
 ]
 
 (* The functions of the API run under the typing lock: a speculating macro
    runs without it (see [MacroContext.do_call_macro]). *)
 let shared_state_api n v =
 	match v with
-	| VFunction _ when List.mem n lock_free_api ->
-		v
+	| VFunction (f,static) when List.mem n lock_free_api ->
+		(* what the call runs is not the code of the macro (see [Claims.api_depth]) *)
+		VFunction ((fun vl -> Claims.in_api (fun () -> f vl)),static)
 	| VFunction (f,static) ->
-		let locked vl = TypingLock.protect (fun () -> f vl) in
-		if List.mem n speculative_api then VFunction (locked,static)
-		else VFunction ((fun vl -> !on_shared_state (); locked vl),static)
+		let site = "api " ^ n in
+		let locked vl = Claims.in_api (fun () -> TypingLock.protect ~site (fun () -> f vl)) in
+		(* a speculating macro whose reads were invalidated does nothing more
+		   (see [Claims.Invalidated]) *)
+		if List.mem n speculative_api then VFunction ((fun vl -> Claims.check_valid (); locked vl),static)
+		else VFunction ((fun vl -> !on_shared_state (fun () -> site); locked vl),static)
 	| _ -> v
 
 let setup get_api =
-	on_shared_state := Claims.end_speculation;
+	on_shared_state := (fun reason -> Claims.end_speculation ~reason ());
 	let api = get_api (fun() -> (EvalContext.curapi (get_ctx())).get_com()) (fun() -> (EvalContext.curapi (get_ctx()))) in
 	List.iter (fun (n,v) ->
 		Hashtbl.replace GlobalState.macro_lib n (shared_state_api n v)
@@ -442,7 +450,9 @@ let setup get_api =
 let do_reuse ctx api args =
 	EvalContext.set_curapi ctx api;
 	ctx.args <- args;
-	ctx.static_prototypes#reset
+	(* the base of the static variables (see [EvalValue.base_mode]) *)
+	with_base_mode (fun () -> ctx.static_prototypes#reset);
+	if ctx.is_macro then reseal_statics ctx.static_prototypes#iter
 
 let add_types ctx types ready =
 	ignore(catch_exceptions ctx (fun () -> ignore(add_types ctx types ready)) null_pos)
@@ -693,11 +703,32 @@ let get_current_com () =
 	(curapi (get_ctx())).MacroApi.get_com()
 
 (* Gives the current thread the evaluation state of the macro interpreter, when
-   a macro is called from a domain typing bodies in parallel
-   (docs/incremental-compilation.md, phase 3.5). *)
+   a macro is called from a domain typing bodies in parallel. *)
+(* the storage of the main thread, for the evaluation state of a domain *)
+let main_storage ctx =
+	try Some (ThreadSafeHashtbl.find ctx.evals 0).eval_storage with Not_found -> None
+
 let () = EvalContext.create_thread_eval := (fun ctx ->
-	EvalThread.create_eval (EvalThread.create_thread_info ctx.next_thread_id (Thread (Thread.self())))
+	EvalThread.create_eval ?main:(main_storage ctx) (EvalThread.create_thread_info ctx.next_thread_id (Thread (Thread.self())))
 )
+
+(* Freezes the @:persistent static variables of the macros (see
+   [EvalValue.freeze_persistent]), while no macro runs. *)
+let freeze_persistent () =
+	if !GlobalState.initialized then begin
+		let ctx = get_ctx () in
+		if ctx.is_macro then freeze_persistent ctx.static_prototypes#iter
+	end
+
+(* The initialization macros of the compilation start ([b] false) or are done:
+   the base of the static variables of the macros changes no more, but in the
+   variables of the prototypes loaded later (see [EvalValue.initialize_statics]). *)
+let set_init_phase_done b =
+	EvalValue.init_phase_done := b;
+	if b && !GlobalState.initialized then begin
+		let ctx = get_ctx () in
+		if ctx.is_macro then reseal_statics ctx.static_prototypes#iter
+	end
 
 let ensure_thread_eval () =
 	if !GlobalState.initialized then begin
@@ -707,5 +738,5 @@ let ensure_thread_eval () =
 			()
 		| None ->
 			let thread = EvalThread.create_thread_info ctx.next_thread_id (Thread (Thread.self())) in
-			Thread_local_storage.set ctx.eval (EvalThread.create_eval thread)
+			Thread_local_storage.set ctx.eval (EvalThread.create_eval ?main:(main_storage ctx) thread)
 	end
