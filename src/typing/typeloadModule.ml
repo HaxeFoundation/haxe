@@ -106,6 +106,7 @@ module ModuleLevel = struct
 			let c = Graft.graft_class m (mk_class m path p (pos d.d_name)) in
 			(* we shouldn't load any other type until we propertly set cl_build *)
 			c.cl_build <- (fun() -> raise_typing_error (s_type_path c.cl_path ^ " is not ready to be accessed, separate your type declarations in several files") p);
+			TAccess.not_ready := c :: !TAccess.not_ready;
 			c.cl_module <- m;
 			c.cl_private <- priv;
 			c.cl_doc <- d.d_doc;
@@ -406,20 +407,22 @@ module TypeLevel = struct
 		   class: macros read them through [cl_build_header]. The checks that need
 		   the super class and interfaces built are run by the build. *)
 		let header_checks = ref None in
+		let header_query = Query.make (Query.Header c.cl_path) in
 		let header () = match !header_checks with
 			| Some fl ->
 				fl
 			| None ->
 				header_checks := Some [];
-				let fl = TypeloadCheck.Inheritance.set_heritance ctx_c c herits p in
+				let fl = Query.run header_query (fun () -> TypeloadCheck.Inheritance.set_heritance ctx_c c herits p) in
 				header_checks := Some fl;
 				c.cl_header_meta <- Some c.cl_meta;
 				fl
 		in
 		c.cl_build_header <- (fun () -> ignore(header ()));
+		let members_query = Query.make (Query.Members c.cl_path) in
 		let build() =
 			c.cl_build <- (fun()-> Building [c]);
-			TypeloadCheck.with_class_building c (fun () ->
+			let r = Query.run members_query (fun () ->
 				try
 					let fl = header () in
 					List.iter (fun f -> f()) fl;
@@ -429,13 +432,19 @@ module TypeLevel = struct
 					Built;
 				with exn ->
 					c.cl_build <- (fun()-> Built);
+					TypeloadFields.delay_connections ctx_c.g cctx;
 					raise exn
-			)
+			) in
+			(* the members are connected once the class is built: whoever gets
+			   the class built gets its members complete *)
+			TypeloadFields.run_connections cctx;
+			r
 		in
 		c.cl_build <- build;
+		TAccess.not_ready := List.filter (fun c' -> c' != c) !TAccess.not_ready;
 		schedule ctx_m.g StageTypes (fun() -> ignore(c.cl_build()));
 		if Meta.has Meta.InheritDoc c.cl_meta then
-			schedule ctx_m.g StageMembers (fun() -> InheritDoc.build_class_doc ctx_m c);
+			Queue.push (fun() -> InheritDoc.build_class_doc ctx_m c) cctx.connections;
 		if (ctx_m.com.platform = Jvm) && not (has_class_flag c CExtern) then
 			add_program_unit ctx_m.g (fun () ->
 				let metas = StrictMeta.check_strict_meta ctx_m c.cl_meta in
@@ -771,9 +780,22 @@ let rec load_hxb_module com g path p =
 			let reader = new HxbReader.hxb_reader path com.hxb_reader_stats (if Common.defined com Define.HxbTimes then Some com.timer_ctx else None) in
 			let read = reader#read api bytes in
 			let m = read EOT in
-			schedule g StageMembers (fun () ->
-				ignore(read EOM);
-			);
+			(* The fields of the types are read with the rest of the module: like
+			   building a class from source, building a class read from a .hxb file
+			   reads them (its [members] query). *)
+			let completed = ref false in
+			let complete () =
+				if not !completed then begin
+					completed := true;
+					ignore(read EOM)
+				end
+			in
+			m.m_extra.m_complete <- complete;
+			List.iter (function
+				| TClassDecl c -> c.cl_build <- (fun () -> complete (); Built)
+				| _ -> ()
+			) m.m_types;
+			schedule g StageMembers complete;
 			m
 		with e ->
 			Printf.eprintf "\x1b[30;41mError loading %s from %s\x1b[0m\n" (snd path) file;
@@ -839,7 +861,6 @@ and load_module' com g m p =
 let load_module ?(origin:module_dep_origin = MDepFromTyping) ctx m p =
 	let m2 = load_module' ctx.com ctx.g m p in
 	add_dependency ~skip_postprocess:true ctx.m.curmod m2 origin;
-	if ctx.stage = StageBodies then run_stages ctx.g StageMembers ("load_module",fst m @ [snd m]);
 	m2
 
 ;;

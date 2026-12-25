@@ -41,6 +41,12 @@ type class_init_ctx = {
 	mutable delayed_expr : (typer * tlazy ref option) list;
 	mutable force_constructor : bool;
 	mutable uninitialized_final : tclass_field list;
+	(* the connection of the members of the class (accessor checks, statics of
+	   the class type, default constructor), run when the build of the class
+	   ends: they are part of its [members] query *)
+	connections : (unit -> unit) Queue.t;
+	(* connections run after the others *)
+	late_connections : (unit -> unit) Queue.t;
 }
 
 type field_init_ctx = {
@@ -429,23 +435,31 @@ let build_module_def ctx mt meta fvars fbuild =
 			None
 	in
 	List.iter (fun f -> f()) (List.rev f_build);
-	let apply_using = function
+	let apply_using acc = function
 		| Meta.Using,el,p ->
-			List.iter (fun e ->
+			List.fold_left (fun acc e ->
 				try
 					let path = List.rev (string_pos_list_of_expr_path_raise e) in
 					let types,filter_classes = ImportHandling.handle_using ctx path (pos e) in
-					(* Delay for #10107, but use schedule_late to make sure base classes run before their children do. *)
-					schedule_late ctx.g StageMembers (fun () ->
-						ti.mt_using <- (filter_classes types) @ ti.mt_using
-					)
+					(fun () -> filter_classes types) :: acc
 				with Exit ->
 					raise_typing_error "dot path expected" (pos e)
-			) el;
+			) acc el
 		| _ ->
-			()
+			acc
 	in
-	List.iter apply_using ti.mt_meta;
+	(* Delayed for #10107; all the @:using of the type are resolved by the same
+	   task, in declaration order. Inherited ones are added when read (see
+	   [TFunctions.type_usings]). *)
+	begin match List.fold_left apply_using [] ti.mt_meta with
+	| [] ->
+		()
+	| pending ->
+		TAccess.set_pending_usings ti (fun () ->
+			List.iter (fun resolve -> ti.mt_using <- resolve () @ ti.mt_using) (List.rev pending)
+		);
+		schedule_late ctx.g StageMembers (fun () -> TAccess.force_usings ti)
+	end;
 	(match f_enum with None -> () | Some f -> f())
 
 let create_class_context c p =
@@ -471,8 +485,32 @@ let create_class_context c p =
 		uninitialized_final = [];
 		delayed_expr = [];
 		has_display_field = false;
+		connections = Queue.create ();
+		late_connections = Queue.create ();
 	} in
 	cctx
+
+(* Runs the connections of a class whose build ended, in the order they were
+   added, then its late connections. *)
+let run_connections cctx =
+	let rec loop () =
+		if not (Queue.is_empty cctx.connections) then begin
+			(Queue.pop cctx.connections) ();
+			loop ()
+		end else if not (Queue.is_empty cctx.late_connections) then begin
+			Queue.transfer cctx.late_connections cctx.connections;
+			loop ()
+		end
+	in
+	loop ()
+
+(* Hands the connections of a class whose build failed to the members
+   stage of [program], as they were before. *)
+let delay_connections g cctx =
+	Queue.iter (fun f -> schedule g StageMembers f) cctx.connections;
+	Queue.iter (fun f -> schedule_late g StageMembers f) cctx.late_connections;
+	Queue.clear cctx.connections;
+	Queue.clear cctx.late_connections
 
 let create_typer_context_for_class ctx cctx p =
 	incr ctx.com.request_scope.stats.s_classes_built;
@@ -720,13 +758,17 @@ module TypeBinding = struct
 	(* Number of reported errors when the typing of each field of [fields_being_inferred] started. *)
 	let errors_at_start : int list ref = ref []
 
+	(* The typing of a field runs as its [sig] query when its type is inferred
+	   from its body, and as its [body] query when its type is declared. *)
 	let while_inferring r ctx cf ~inferred f =
 		fields_being_inferred := (r,ctx,cf,inferred) :: !fields_being_inferred;
 		errors_at_start := Atomic.get Common.reported_errors :: !errors_at_start;
+		let path = ctx.c.curclass.cl_path in
+		let q = Query.make (if inferred then Query.Sig(path,cf.cf_name) else Query.Body(path,cf.cf_name)) in
 		Std.finally (fun () ->
 			fields_being_inferred := List.tl !fields_being_inferred;
 			errors_at_start := List.tl !errors_at_start
-		) f ()
+		) (fun () -> Query.run q f) ()
 
 	(* Haxe 6 makes the field the unit of inference: a field's type must be fully
 	   known at the end of its own typing. Reports the field types that still
@@ -1772,7 +1814,7 @@ let create_property (ctx,cctx,fctx) c f cf (get,set,t,eo) p =
 		with Not_found ->
 			()
 	in
-	let delay_check = schedule ctx.g StageMembers in
+	let delay_check f = Queue.push f cctx.connections in
 	let get = (match get with
 		| "null",_ -> AccNo
 		| "dynamic",_ -> AccCall
@@ -2089,12 +2131,12 @@ let init_class ctx_c cctx c p herits fields =
 	end;
 	c.cl_ordered_statics <- List.rev c.cl_ordered_statics;
 	c.cl_ordered_fields <- List.rev c.cl_ordered_fields;
-	schedule ctx_c.g StageMembers (fun () -> match follow c.cl_type with
+	Queue.push (fun () -> match follow c.cl_type with
 		| TAnon an ->
 			an.a_fields <- c.cl_statics
 		| _ ->
 			die "" __LOC__
-	);
+	) cctx.connections;
 	(*
 		make sure a default contructor with same access as super one will be added to the class structure at some point.
 	*)
@@ -2131,5 +2173,5 @@ let init_class ctx_c cctx c p herits fields =
 	end;
 	if not has_struct_init then
 		(* add_constructor does not deal with overloads correctly *)
-		if not com.config.pf_overload then schedule_late ctx_c.g StageMembers (fun() -> TypeloadFunction.add_constructor ctx_c c cctx.force_constructor p);
+		if not com.config.pf_overload then Queue.push (fun() -> TypeloadFunction.add_constructor ctx_c c cctx.force_constructor p) cctx.late_connections;
 	finalize_class ctx_c cctx

@@ -124,7 +124,7 @@ let make_scrutinee ctx (subject : subject) e_switch cons =
 						| None -> add (ConStatic(c,cf),null_pos)
 						end;
 					| _ -> add (ConStatic(c,cf),null_pos)
-			) c.cl_ordered_statics;
+			) (TAccess.Members.ordered_statics c);
 			let real_kind,_ = loop true (Abstract.get_underlying_type a pl) in
 			real_kind,CompileTimeFinite
 		| TAbstract(a,pl) when not (Meta.has Meta.CoreType a.a_meta) ->
@@ -139,7 +139,7 @@ let make_scrutinee ctx (subject : subject) e_switch cons =
 			SKLength (ArrayAccess.get_array_access ctx t e_switch.epos),Infinite
 		| TEnum(en,pl) ->
 			if not deep then
-				PMap.iter (fun _ ef -> add (ConEnum(en,ef),null_pos)) en.e_constrs;
+				PMap.iter (fun _ ef -> add (ConEnum(en,ef),null_pos)) (TAccess.Members.enum_constructors en);
 			SKEnum,RunTimeFinite
 		| TAnon _ ->
 			SKValue,Infinite

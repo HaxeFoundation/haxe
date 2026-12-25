@@ -397,7 +397,7 @@ let get_abstract_froms ctx a pl =
 				acc)
 		| _ ->
 			acc
-	) l a.a_from_field
+	) l (TAccess.Members.abstract a).a_from_field
 
 let safe_nav_branch ctx sn f_then =
 	(* generate null-check branching for the safe navigation chain *)
