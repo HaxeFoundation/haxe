@@ -68,6 +68,31 @@ private typedef NumbersNull = {
 	?ni64 : hl.I64,
 	?nguid : hl.GUID,
 }
+@:struct private class DynStruct {
+	public var value : Int;
+	public function new( value ) {
+		this.value = value;
+	}
+}
+
+private class DynStructHolder {
+	@:packed public var s(default,null) : DynStruct;
+	public function new() {
+	}
+}
+
+@:keep private class DynCalls {
+	public var guid(default,set) : hl.GUID;
+	public var struct(default,set) : DynStruct;
+	public function new() {
+	}
+	function set_guid( v ) return guid = v;
+	function set_struct( v ) return struct = v;
+	public function retGuid( a : hl.GUID, i : Int, b : hl.GUID ) return i > 0 ? a : b;
+	public function retStruct( s : DynStruct ) return s;
+	public function retPacked( h : DynStructHolder ) : DynStruct return h.s;
+	public function nulls( a : Null<Int>, b : Null<hl.GUID>, c : Null<Float> ) return a == 1 && b == null && c == 2.5;
+}
 #end
 
 class TestHL extends Test {
@@ -343,6 +368,40 @@ class TestHL extends Test {
 		t(arr[2] == 0xEF);
 		t(arr[3] == 10);
 		t(arr[4] == ui8);
+	}
+
+	public function testDynamicCallTypes() {
+		var guid : hl.GUID = haxe.Int64.make(0xF, 1);
+		var other : hl.GUID = haxe.Int64.make(2, 3);
+		var c = new DynCalls();
+		var d : Dynamic = c;
+
+		Reflect.setProperty(c, "guid", guid);
+		t(c.guid == guid);
+		var r : hl.GUID = d.retGuid(guid, 1, other);
+		t(r == guid);
+		var r : hl.GUID = d.retGuid(guid, 0, other);
+		t(r == other);
+
+		Reflect.setProperty(c, "struct", new DynStruct(5));
+		eq(5, c.struct.value);
+		var r : DynStruct = Reflect.callMethod(c, c.retStruct, [new DynStruct(6)]);
+		eq(6, r.value);
+		var h = new DynStructHolder();
+		h.s.value = 7;
+		var r : DynStruct = Reflect.callMethod(c, c.retPacked, [h]);
+		eq(7, r.value);
+
+		t(d.nulls(1, null, 2.5));
+
+		// closure wrappers
+		var fun : Dynamic = function( v : hl.GUID ) return v == guid;
+		var isGuid : Dynamic -> Bool = fun;
+		t(isGuid(guid));
+		f(isGuid(other));
+		var fun : Dynamic = function( v : Dynamic ) return Std.string(v);
+		var toStr : hl.GUID -> String = fun;
+		eq("####-#w##-##&", toStr(guid));
 	}
 
 	public function testNumberOp() {
