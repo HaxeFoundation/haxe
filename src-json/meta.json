@@ -458,7 +458,7 @@
 	{
 		"name": "HlNoStore",
 		"metadata": ":hlNoStore",
-		"doc": "Declares that a native function does not store the given arguments (all of them if none is specified) nor what they contain. They can still be returned. This allows the values to be allocated on the stack.",
+		"doc": "Declares that a function does not store the given arguments (all of them if none is specified) nor what they contain, so they can be allocated on the stack. They can still be returned. This is not checked: if they are stored, it can crash.",
 		"params": ["Argument names"],
 		"platforms": ["hl"],
 		"targets": ["TClassField"]

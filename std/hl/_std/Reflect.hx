@@ -99,6 +99,7 @@ class Reflect {
 	}
 
 	@:hlNative("std", "dyn_compare")
+	@:hlNoStore
 	public static function compare<T>(a:T, b:T):Int {
 		return 0;
 	}

@@ -3892,30 +3892,35 @@ let add_native ctx c f lib name =
 	));
 	DynArray.add ctx.cur.g_natives fid
 
-(* the arguments of the natives having a [@:hlNoStore], see Hlescape *)
-let get_no_store_natives com : Hlescape.no_store =
-	let h = Hashtbl.create 0 in
-	let add f p names =
-		let rec native = function
-			| (Meta.HlNative,[(EConst(String(lib,_)),_);(EConst(String(name,_)),_)],_) :: _ -> lib, name
-			| (Meta.HlNative,[(EConst(String(lib,_)),_)],_) :: _ -> lib, f.cf_name
-			| (Meta.HlNative,_,_) :: _ -> "std", f.cf_name
-			| _ :: l -> native l
-			| [] -> abort "@:hlNoStore requires a native function" p
-		in
-		let args = match follow f.cf_type with TFun (args,_) -> List.map (fun (n,_,_) -> n) args | _ -> [] in
+(* the functions having a [@:hlNoStore], see Hlescape *)
+let get_no_store com =
+	let ns = { Hlescape.ns_natives = Hashtbl.create 0; ns_functions = Hashtbl.create 0 } in
+	let add c static f names p =
+		let args = match follow f.cf_type with TFun (args,_) -> List.map (fun (n,_,_) -> n) args | _ -> abort "@:hlNoStore requires a function" p in
+		let args = if static then args else "this" :: args in
 		let names = List.map (function
 			| (EConst (Ident n),p) -> if not (List.mem n args) then abort ("Unknown argument " ^ n) p; n
 			| (_,p) -> abort "Argument name expected" p
 		) names in
-		Hashtbl.replace h (native f.cf_meta) (Array.of_list (List.map (fun n -> names = [] || List.mem n names) args))
+		let rec loop = function
+			| (Meta.HlNative,[(EConst(String(lib,_)),_);(EConst(String(name,_)),_)],_) :: _ -> ns.ns_natives, (lib,name)
+			| (Meta.HlNative,[(EConst(String(lib,_)),_)],_) :: _ -> ns.ns_natives, (lib,f.cf_name)
+			| (Meta.HlNative,_,_) :: _ -> ns.ns_natives, ("std",f.cf_name)
+			| _ :: l -> loop l
+			| [] -> ns.ns_functions, (s_type_path c.cl_path,f.cf_name)
+		in
+		let h, key = loop f.cf_meta in
+		Hashtbl.replace h key (Array.of_list (List.map (fun n -> names = [] || List.mem n names) args))
 	in
 	List.iter (function
 		| TClassDecl c ->
-			List.iter (fun f -> List.iter (fun (m,args,p) -> if m = Meta.HlNoStore then add f p args) f.cf_meta) c.cl_ordered_statics
+			let check static f = List.iter (fun (m,names,p) -> if m = Meta.HlNoStore then add c static f names p) f.cf_meta in
+			List.iter (check true) c.cl_ordered_statics;
+			List.iter (check false) c.cl_ordered_fields;
+			Option.may (check false) c.cl_constructor
 		| _ -> ()
 	) com.types;
-	h
+	ns
 
 let generate_static ctx c f =
 	match f.cf_kind with
@@ -5494,7 +5499,7 @@ let generate_code ?(sequential=false) com =
 	t();
 	if ctx.optimize && ctx.hl2 && not (Gctx.raw_defined com "hl_no_stack_alloc") then begin
 		let t = timer ["generate";"hl";"escape"] in
-		let code = Parallel.run_with_pool com.pool (fun pool -> Hlescape.optimize pool (get_no_store_natives com) code) in
+		let code = Parallel.run_with_pool com.pool (fun pool -> Hlescape.optimize pool (get_no_store com) code) in
 		t();
 		code, gnames
 	end else

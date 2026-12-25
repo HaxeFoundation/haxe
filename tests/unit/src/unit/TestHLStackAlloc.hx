@@ -52,6 +52,25 @@ private class Holder {
 		this.p = p;
 }
 
+private class Contract {
+	public static var last:Point;
+
+	public function new() {}
+
+	@:hlNoStore(p) public function use(p:Point, other:Point)
+		return p.x;
+}
+
+private class StoringContract extends Contract {
+	override function use(p:Point, other:Point) {
+		// only stored during the call
+		Contract.last = p;
+		var x = Contract.last.x;
+		Contract.last = other;
+		return x;
+	}
+}
+
 private enum Shape {
 	Empty;
 	Circle(r:Int);
@@ -114,6 +133,24 @@ class TestHLStackAlloc extends Test {
 			case Rect(_, b): b;
 			default: null;
 		}
+
+	@:hlNoStore @:pure(false) static function storeTemp(p:Point) {
+		global = p;
+		var x = global.x;
+		global = null;
+		return x;
+	}
+
+	@:hlNoStore @:pure(false) static function contractIdentity(p:Point) {
+		storeTemp(p);
+		return p;
+	}
+
+	@:hlNoStore @:pure(false) static function contractContent(h:Holder)
+		return h.p;
+
+	@:pure(false) static function useContract(c:Contract, p:Point, other:Point)
+		return c.use(p, other);
 
 	@:pure(false) static function visit(v:Visitor, p:Point)
 		return v.visit(p);
@@ -234,6 +271,20 @@ class TestHLStackAlloc extends Test {
 		check(before, 90);
 	}
 
+	function testNoStore() {
+		eq(storeTemp(new Point(100, 101)), 100);
+		// what is returned is still tracked
+		global = contractIdentity(new Point(102, 103));
+		check(global, 102);
+		var h = new Holder();
+		h.set(new Point(104, 105));
+		global = contractContent(h);
+		check(global, 104);
+		// and so are the arguments that are not listed
+		eq(useContract(new StoringContract(), new Point(106, 107), new Point(108, 109)), 106);
+		check(Contract.last, 108);
+	}
+
 	#if (hl_ver >= version("2.0.0") && !hl_no_stack_alloc)
 	function allocs(f:Int->Int) {
 		var before = hl.Gc.stats().allocationCount;
@@ -263,6 +314,14 @@ class TestHLStackAlloc extends Test {
 	static function tempBox(i:Int)
 		return isInt(i) ? compare(i, i + 1) : 0;
 
+	static function tempContract(i:Int)
+		return storeTemp(new Point(i, i)) + storeTemp(contractIdentity(new Point(i, i)));
+
+	static var contract:Contract = new StoringContract();
+
+	static function tempOverride(i:Int)
+		return contract.use(new Point(i, i), null) + useContract(contract, new Point(i, i), null);
+
 	static function keptObject(i:Int) {
 		store(new Point(i, i));
 		return i;
@@ -273,6 +332,8 @@ class TestHLStackAlloc extends Test {
 		t(allocs(tempEnum) < LOOP / 10);
 		t(allocs(tempContent) < LOOP / 10);
 		t(allocs(tempBox) < LOOP / 10);
+		t(allocs(tempContract) < LOOP / 10);
+		t(allocs(tempOverride) < LOOP / 10);
 		t(allocs(keptObject) >= LOOP / 2);
 	}
 	#end
