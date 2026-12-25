@@ -579,10 +579,8 @@ type func = {
 	contract : bool array; (* the parameters that are considered as not stored *)
 }
 
-let prepare code =
+let prepare code classes =
 	let children = Hashtbl.create 0 and methods = Hashtbl.create 0 and specials = Hashtbl.create 0 and unsized = Hashtbl.create 0 in
-	let types,_ = gather_types code in
-	let classes = List.filter_map (function HObj p | HStruct p -> Some p | _ -> None) (Array.to_list types) in
 	List.iter (fun p ->
 		match p.psuper with
 		| Some psup -> Hashtbl.replace children psup.pname (p :: (try Hashtbl.find children psup.pname with Not_found -> []))
@@ -609,7 +607,7 @@ let prepare code =
 		) p.pproto;
 		if p.pbindings <> [] then iter_children (fun p -> Hashtbl.replace unsized p.pname ()) p
 	) classes;
-	{ pcode = code; children; methods; specials; unsized }, classes
+	{ pcode = code; children; methods; specials; unsized }
 
 (* the contracts by function, the ones of a method apply to its overrides *)
 let get_contracts prog classes no_store =
@@ -844,9 +842,10 @@ let solve prog classes no_store scans =
 		) allocs
 	) scans
 
-let optimize pool no_store code =
+(* [classes] are all the classes of the code *)
+let optimize pool no_store code classes =
 	let nfuns = Array.length code.functions in
-	let prog, classes = prepare code in
+	let prog = prepare code classes in
 	let natives = Array.map (fun (lib,name,_,_) ->
 		let native = code.strings.(lib), code.strings.(name) in
 		native, (try Hashtbl.find no_store.ns_natives native with Not_found -> [||])
