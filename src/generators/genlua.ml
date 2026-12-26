@@ -626,6 +626,11 @@ and gen_call ctx e el =
      | TField (_, FStatic( { cl_path = ([],"Std") }, { cf_name = "string" })),[{eexpr = TCall({eexpr=TField (_, FStatic( { cl_path = ([],"Std") }, { cf_name = "string" }))}, _)} as el] ->
          (* unwrap recursive Std.string(Std.string(...)) declarations to Std.string(...) *)
          gen_value ctx el;
+     | TField (x, FAnon { cf_name = ("hasNext" | "next") as name }), [] when needs_field_check e && (match follow e.etype with TFun ([],_) -> true | _ -> false) ->
+         (* Loops call these all the time. They have no arguments, so a plain function ignores the
+            object that a method needs, and there is nothing to check. *)
+         gen_value ctx x;
+         print ctx ":%s()" name
      | TField (x, fa), el when needs_field_check e ->
          add_feature ctx "use.string";
          let has_spread = List.exists (fun e -> match (Texpr.skip e).eexpr with TUnop (Spread,_,_) -> true | _ -> false) el in
