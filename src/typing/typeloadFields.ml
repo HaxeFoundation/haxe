@@ -1387,6 +1387,10 @@ let create_method (ctx,cctx,fctx) c f cf fd p =
 			if fctx.field_kind = CfrConstructor then FunConstructor else if fctx.is_static then FunStatic else FunMember
 	in
 	init_meta_overloads ctx (Some c) cf;
+	(* Completion also needs argument positions when method bodies are not typed or loaded. *)
+	if fmode = FunConstructor && Meta.has Meta.StructInit c.cl_meta
+		&& fd.f_args <> [] && not (Meta.has Meta.HaxeArguments cf.cf_meta) then
+		cf.cf_meta <- (Meta.HaxeArguments,[EFunction(FKAnonymous,{fd with f_expr = None}),null_pos],null_pos) :: cf.cf_meta;
 	if fctx.do_bind then
 		TypeBinding.bind_method ctx cctx fctx fmode cf t args ret fd.f_expr function_mode (match fd.f_expr with Some e -> snd e | None -> f.cff_pos)
 	else begin

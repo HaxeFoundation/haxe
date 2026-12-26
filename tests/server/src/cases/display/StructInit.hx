@@ -1,5 +1,7 @@
 package cases.display;
 
+import haxe.display.JsonModuleTypes.JsonAnon;
+
 class StructInit extends DisplayTestCase {
 	/**
 		@:structInit
@@ -108,6 +110,30 @@ class StructInit extends DisplayTestCase {
 		eq(true, isField(fields[1], "a", "Int"));
 		eq(true, isField(fields[2], "z", "Int"));
 		eq(true, isField(fields[3], "d", "Int"));
+	}
+
+	/**
+		class Main {
+			static function main() {
+				var bar:Bar = {-1-};
+			}
+		}
+	**/
+	function testConstructorArgumentOrder() {
+		vfs.putContent("Bar.hx", "@:structInit class Bar { function new(b:Int, a:Int, z:Int, d:Int) {} }");
+		@:coroutine function checkOrder() {
+			final result = runHaxeJson([], DisplayMethods.Completion, {
+				file: file,
+				offset: offset(1),
+				wasAutoTriggered: false
+			});
+			final anon:JsonAnon = result.mode.args.compatibleTypes[0].args;
+			Assert.same(["b", "a", "z", "d"], anon.fields.map(field -> field.name));
+		}
+		checkOrder();
+		runHaxe(["Bar"]);
+		assertSuccess();
+		checkOrder();
 	}
 
 	/**
