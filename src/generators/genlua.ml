@@ -2357,14 +2357,15 @@ let generate com =
     println ctx "end";
     newline ctx;
 
+    if has_feature ctx "use._hx_funcToField" || has_feature ctx "use._hx_anonToField" then
+        print_file (find_file "lua/_lua/_hx_func_forms.lua");
+
     List.iter (fun (feature, path) ->
         if has_feature ctx feature then
             print_file (find_file path)
     ) [
         "use._hx_bind", "lua/_lua/_hx_bind.lua";
         "use._hx_staticToInstance", "lua/_lua/_hx_static_to_instance.lua";
-        "use._hx_funcToField", "lua/_lua/_hx_func_to_field.lua";
-        "use._hx_anonToField", "lua/_lua/_hx_anon_to_field.lua";
         "Math.random", "lua/_lua/_hx_random_init.lua";
         "use._hx_print", "lua/_lua/_hx_print.lua";
         "use._hx_apply_self", "lua/_lua/_hx_apply_self.lua";

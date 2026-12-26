@@ -72,6 +72,37 @@ class Issue10089 extends Test {
 		params.callback("anon");
 	}
 
+	#if lua
+	function testRoundTrip() {
+		var calls = [];
+		checkRoundTrip({callback: arg -> calls.push(arg)}, arg -> calls.push("own " + arg));
+		eq(calls.join(","), "literal,own stored");
+	}
+
+	function checkRoundTrip(params:Issue10089Params, own:String->Void) {
+		// reading a field twice gives the same function
+		final first = params.callback;
+		staticCallback = params.callback;
+		t(Reflect.compareMethods(first, staticCallback));
+
+		// saving and restoring a field doesn't wrap the function again
+		for (_ in 0...10) {
+			final saved = params.callback;
+			params.callback = own;
+			params.callback = saved;
+		}
+		staticCallback = params.callback;
+		t(Reflect.compareMethods(first, staticCallback));
+		params.callback("literal");
+
+		// a function stored in a field is the same function when read back
+		params.callback = own;
+		staticCallback = params.callback;
+		t(Reflect.compareMethods(own, staticCallback));
+		staticCallback("stored");
+	}
+	#end
+
 	function test() {
 		var result = "";
 		var callback = function(arg:String) {
