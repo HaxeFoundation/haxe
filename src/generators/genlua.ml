@@ -455,7 +455,11 @@ and gen_checked_field ctx x name =
     gen_value ctx x;
     print ctx ",\"%s\")" (StringHelper.s_escape name)
 
-(* e without the check, for comparisons with null *)
+and is_basic_type t = match follow t with
+    | TAbstract ({ a_path = [],("Int" | "Float" | "Bool") },_) | TInst ({ cl_path = [],"String" },_) -> true
+    | _ -> false
+
+(* e without the check, for values that are only compared with null or that can't be functions *)
 and gen_unchecked ctx e = match e.eexpr with
     | TField (x, fa) when needs_field_check e && not (is_possible_string_field x (field_name fa)) ->
         gen_value ctx x;
@@ -624,7 +628,11 @@ and gen_call ctx e el =
          gen_value ctx el;
      | TField (x, fa), el when needs_field_check e ->
          add_feature ctx "use.string";
-         spr ctx "_hx_call(";
+         let has_spread = List.exists (fun e -> match (Texpr.skip e).eexpr with TUnop (Spread,_,_) -> true | _ -> false) el in
+         (match el with
+          | [] -> spr ctx "_hx_call0("
+          | [_] when not has_spread -> spr ctx "_hx_call1("
+          | _ -> spr ctx "_hx_call(");
          gen_value ctx x;
          print ctx ",\"%s\"" (StringHelper.s_escape (field_name fa));
          if el <> [] then spr ctx ",";
@@ -1122,6 +1130,7 @@ and gen_expr ?(local=true) ctx e = begin
                         spr ctx "_hx_staticToInstance(";
                         gen_expr ctx e1;
                         spr ctx ")";
+                    | _ when is_basic_type v.v_type -> gen_unchecked ctx e
                     | _ -> gen_value ctx e);
         end
     | TNew (c,_,el) ->
@@ -1476,6 +1485,8 @@ and gen_value ctx e =
         unsupported e.epos
     | TCast (e1, Some t) ->
         gen_cast ctx gen_value e1 t
+    | TCast (e1, _) when is_basic_type e.etype ->
+        gen_unchecked ctx (Texpr.skip e1)
     | TCast (e1, _) ->
         gen_value ctx e1
     | TVar _
@@ -2306,7 +2317,7 @@ let generate com =
     List.iter (generate_type_forward ctx) com.types; newline ctx;
 
     (* Generate some dummy placeholders for utility libs that may be required*)
-    println ctx "local _hx_bind, _hx_bit, _hx_staticToInstance, _hx_field, _hx_call, _hx_print, _hx_apply_self, _hx_box_mr, _hx_bit_clamp, _hx_table, _hx_bit_raw, _hx_dyn_add, _hx_wrap_if_string_field, _hx_handle_error, _hx_luv";
+    println ctx "local _hx_bind, _hx_bit, _hx_staticToInstance, _hx_field, _hx_call, _hx_call0, _hx_call1, _hx_print, _hx_apply_self, _hx_box_mr, _hx_bit_clamp, _hx_table, _hx_bit_raw, _hx_dyn_add, _hx_wrap_if_string_field, _hx_handle_error, _hx_luv";
     println ctx "local _hx_pcall_default = {};";
     println ctx "local _hx_pcall_break = {};";
 

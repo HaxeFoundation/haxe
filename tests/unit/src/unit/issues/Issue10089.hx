@@ -100,6 +100,41 @@ class Issue10089 extends Test {
 		nested.params.callback("nested");
 	}
 
+	function testInstanceAsStructure() {
+		checkInstance(new Issue10089Holder(arg -> forms.push(arg)));
+		eq(forms.join(","), "call,local,array,literal,replaced");
+	}
+
+	function checkInstance(params:Issue10089Params) {
+		forms = [];
+		params.callback("call");
+		final local = params.callback;
+		local("local");
+		[params.callback, null][0]("array");
+		final literal:Issue10089Params = {callback: params.callback};
+		literal.callback("literal");
+		params.callback = arg -> forms.push(arg);
+		params.callback("replaced");
+	}
+
+	function testDynamicObject() {
+		forms = [];
+		checkDynamicObject("anon", {callback: arg -> forms.push(arg)});
+		checkDynamicObject("instance", new Issue10089Holder(arg -> forms.push(arg)));
+		eq(forms.join(","), "anon,anon local,anon reflect,anon stored,anon set,instance,instance local,instance reflect,instance stored,instance set");
+	}
+
+	function checkDynamicObject(name:String, object:Dynamic) {
+		object.callback(name);
+		final local:String->Void = object.callback;
+		local(name + " local");
+		Reflect.callMethod(object, Reflect.field(object, "callback"), [name + " reflect"]);
+		object.callback = local;
+		object.callback(name + " stored");
+		Reflect.setField(object, "callback", local);
+		object.callback(name + " set");
+	}
+
 	function testDynamicMethod() {
 		checkDynamicMethod(new Issue10089Holder(null), {callback: arg -> forms.push(arg)}, true);
 		eq(forms.join(","), "array,map,returned,conditional,chain,chain anon,chain var");
