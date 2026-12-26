@@ -53,6 +53,46 @@ class Issue6065Implementation {
 }
 #end
 
+private abstract ScoreLookup(Int) {
+	public function new() {
+		this = 0;
+	}
+
+	@:arrayAccess public function getNumeric<T:Float>(q:{values:Array<T>, target:T}):String {
+		return "numeric";
+	}
+
+	@:arrayAccess public function getByLabel<T>(q:{values:Array<T>, target:String}):String {
+		return "label";
+	}
+}
+
+private abstract ListAppender(Int) {
+	public function new() {
+		this = 0;
+	}
+
+	@:arrayAccess public function appendString(list:Array<String>, value:String):String {
+		list.push(value);
+		return value;
+	}
+
+	@:arrayAccess public function appendValue<T>(list:Array<T>, value:T):T {
+		list.push(value);
+		return value;
+	}
+}
+
+private abstract TileGrid(Array<Array<String>>) from Array<Array<String>> {
+	@:arrayAccess public function setRegion(region:{x:Int, y:Int, ?width:Int}, tiles:Array<String>):Void {
+		throw "Expected a single tile";
+	}
+
+	@:arrayAccess public function setCell(cell:{x:Int, y:Int}, tile:String):Void {
+		this[cell.y][cell.x] = tile;
+	}
+}
+
 class TestConstrainedMonomorphs extends Test {
 
 	function infer(arg) {
@@ -146,6 +186,37 @@ class TestConstrainedMonomorphs extends Test {
 		var y = null;
 		constrainedToTypedefOfSibling(y, y);
 		noAssert();
+	}
+
+	function testArrayAccessMonoRollbackRead() {
+		var lookup = new ScoreLookup();
+		var nums = [];
+		eq("label", lookup[{values: nums, target: "avg"}]);
+		nums.push(1);
+		eq(1, nums[0]);
+
+		var nums2 = new Array();
+		eq("label", lookup[{values: nums2, target: "avg"}]);
+		nums2.push(2);
+		eq(2, nums2[0]);
+	}
+
+	function testArrayAccessMonoRollbackWrite() {
+		var appender = new ListAppender();
+		var items = new Array();
+		appender[items] = 42;
+		items.push(1);
+		eq(42, items[0]);
+		eq(1, items[1]);
+	}
+
+	function testRejectedRegionSetterKeepsCellType() {
+		var rows = [["sand"]];
+		var grid:TileGrid = rows;
+		var cell = {x: 0, y: 0};
+		grid[cell] = "grass";
+		eq("grass", rows[0][0]);
+		t(HelperMacros.typeError(cell.width));
 	}
 
 }
