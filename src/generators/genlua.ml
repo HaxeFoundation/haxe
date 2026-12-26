@@ -434,6 +434,44 @@ let rec is_function_type t =
     | TAbstract({a_path=["haxe"],"Function" },_) -> true
     | _ -> false
 
+(* Functions are called with dot syntax, except those in anon fields and in methods: these
+   are called with colon syntax and take the object first ("method form"). gen_value converts
+   what it reads from an anon field, so any other value is in the form for dot syntax. *)
+and is_method_form_read e = match e.eexpr with
+    | TField ({ eexpr = TLocal v }, _) when Meta.has Meta.MultiReturn v.v_meta -> false
+    | TField (x, FAnon cf) ->
+        (is_function_type e.etype || is_function_type cf.cf_type)
+        && not (Meta.has Meta.SelfCall cf.cf_meta)
+        && not (is_possible_string_field x cf.cf_name)
+    | TField (x, (FInstance (_,_,{ cf_kind = Method MethDynamic }) as fa)) ->
+        not (is_dot_access x fa)
+    | _ -> false
+
+(* e without the conversion to dot syntax *)
+and gen_unconverted ctx e =
+    let e' = Texpr.skip e in
+    if is_method_form_read e' then gen_expr ctx e' else gen_value ctx e
+
+(* e as a function in method form. The form of a Dynamic value is unknown, so it's left alone. *)
+and gen_method_form ctx e = match (Texpr.skip e).eexpr with
+    | TConst TNull | TField (_, FDynamic _) ->
+        gen_value ctx e
+    | _ when is_method_form_read (Texpr.skip e) ->
+        gen_unconverted ctx e
+    | _ ->
+        add_feature ctx "use._hx_funcToField";
+        spr ctx "_hx_funcToField(";
+        gen_value ctx e;
+        spr ctx ")"
+
+and gen_assign_target ctx e = match e.eexpr with
+    | TField (x, ef) when is_possible_string_field x (field_name ef) ->
+        (* Assignment target can never be a string, so skip _hx_wrap_if_string_field *)
+        gen_value ctx x;
+        spr ctx (field (field_name ef))
+    | _ ->
+        gen_unconverted ctx e
+
 and gen_argument ?(reflect=false) ctx e = begin
     match e.eexpr with
     | TField (x, ((FInstance (_, _, f) | FAnon(f) | FClosure(_,f)) as i)) when ((is_function_type e.etype) && (not(is_dot_access x i))) ->
@@ -1094,14 +1132,6 @@ and gen_expr ?(local=true) ctx e = begin
                         spr ctx "_hx_staticToInstance(";
                         gen_expr ctx e1;
                         spr ctx ")";
-                    | TField(_, FAnon f) when is_function_type f.cf_type ->
-                        (* Unwrap function from anon object when storing in local variable.
-                           Anon functions are wrapped with function(_,...) return f(...) end to work with colon syntax.
-                           Local variables are called with dot syntax, so we need to add a dummy self argument. *)
-                        add_feature ctx "use._hx_anonToField";
-                        spr ctx "_hx_anonToField(";
-                        gen_value ctx e;
-                        spr ctx ")";
                     | _ -> gen_value ctx e);
         end
     | TNew (c,_,el) ->
@@ -1401,10 +1431,8 @@ and gen_anon_value ctx e =
              |_ -> ());
             spr ctx "end");
         ctx.separator <- true
-    | _ when (is_function_type e.etype) && e.eexpr <> TConst TNull ->
-        spr ctx "function(_,...) return (";
-        gen_value ctx e;
-        spr ctx ")(...) end";
+    | _ when is_function_type e.etype ->
+        gen_method_form ctx e
     | _->
         gen_value ctx e
 
@@ -1438,6 +1466,11 @@ and gen_value ctx e =
         )
     in
     match e.eexpr with
+    | TField _ when is_method_form_read e ->
+        add_feature ctx "use._hx_anonToField";
+        spr ctx "_hx_anonToField(";
+        gen_expr ctx e;
+        spr ctx ")"
     | TBinop (OpAssign, e1, e2) ->
         spr ctx "(function() ";
         gen_block_element ctx e;
@@ -1566,25 +1599,20 @@ and gen_tbinop ctx op e1 e2 =
           | _, TBinop(OpAssign as op, e3, e4) ->
               gen_tbinop ctx op e3 e4;
               newline ctx;
-              gen_value ctx e1;
-              spr ctx " = ";
-              gen_value ctx e3;
-          (* Anon fields hold functions in method form; a value read from an anon field already is, and a Dynamic one is unknown *)
-          | TField(_, (FClosure _ | FAnon _)), _ when is_function_type e2.etype && (match (Texpr.skip e2).eexpr with TField(_, (FAnon _ | FDynamic _)) | TConst TNull -> false | _ -> true) ->
-              gen_assign_wrapped ctx op e1 e2 "_hx_funcToField";
-          | TField(e3, (FInstance _ as lhs)), TField(e4, (FInstance _ as rhs)) when is_function_type e2.etype && not (is_dot_access e3 lhs) && (is_dot_access e4 rhs) ->
-              gen_assign_wrapped ctx op e1 e2 "_hx_funcToField";
-          | TField(e3, (FInstance _ as ci)), TField(e4, (FClosure _ | FStatic _)) when is_function_type e2.etype && not (is_dot_access e3 ci) ->
-              gen_assign_wrapped ctx op e1 e2 "_hx_funcToField";
-          | TField(e3, (FInstance(_, _, icf) as ci)), TField(e4, FAnon _) when is_function_type e2.etype && (match icf.cf_kind with Var _ -> true | _ -> false) && is_dot_access e3 ci ->
-              gen_assign_wrapped ctx op e1 e2 "_hx_anonToField";
+              ctx.iife_assign <- false;
+              gen_tbinop ctx op e1 e3;
+              ctx.iife_assign <- iife_assign;
+          | TField(e3, ((FClosure _ | FAnon _ | FInstance _) as ci)), _ when is_function_type e2.etype && not (is_dot_access e3 ci) ->
+              gen_assign_target ctx e1;
+              print ctx " %s " (Ast.s_binop op);
+              gen_method_form ctx e2
           | TField(e3, (FInstance(_, _, icf) as ci)), TField(e4, FDynamic _) when is_function_type icf.cf_type && (match icf.cf_kind with Var _ -> true | _ -> false) && is_dot_access e3 ci ->
               gen_assign_wrapped ctx op e1 e2 "_hx_anonToField";
-          (* Locals (including the temporaries of values like `c ? o.f : null`) and static vars are called with dot syntax *)
-          | (TLocal _ | TField(_, FStatic(_, { cf_kind = Var _ }))), TField(_, FAnon _) when is_function_type e2.etype ->
-              gen_assign_wrapped ctx op e1 e2 "_hx_anonToField";
-          | TField(e3, (FInstance _ as ci)), TLocal t when ((is_function_type t.v_type) && (not (is_dot_access e3 ci))) ->
-              gen_assign_wrapped ctx op e1 e2 "_hx_funcToField";
+          (* The form that a field of a Dynamic object needs is unknown: most are anon objects, so copy the function as it is *)
+          | (TField(_, FDynamic _) | TArray({ etype = TDynamic _ }, _)), _ when is_method_form_read (Texpr.skip e2) ->
+              gen_assign_target ctx e1;
+              print ctx " %s " (Ast.s_binop op);
+              gen_unconverted ctx e2
           | _, TCast ({ eexpr = TTypeExpr mt } as e1, None) when (match mt with TClassDecl {cl_path = ([],"Array")} -> false | _ -> true) ->
               add_feature ctx "use._hx_staticToInstance";
               gen_value ctx e1;
@@ -1592,14 +1620,8 @@ and gen_tbinop ctx op e1 e2 =
               spr ctx "_hx_staticToInstance(";
               gen_expr ctx e2;
               spr ctx ")";
-          | TField(e3, ef), _ when is_possible_string_field e3 (field_name ef) ->
-              (* Assignment target can never be a string, so skip _hx_wrap_if_string_field *)
-              gen_value ctx e3;
-              spr ctx (field (field_name ef));
-              print ctx " %s " (Ast.s_binop op);
-              gen_value ctx e2
           | _ ->
-              gen_value ctx e1;
+              gen_assign_target ctx e1;
               print ctx " %s " (Ast.s_binop op);
               gen_value ctx e2);
          if iife_assign then begin
@@ -1672,13 +1694,19 @@ and gen_tbinop ctx op e1 e2 =
          spr ctx ")";
      | _ -> begin
              (* wrap expressions used in comparisons for lua *)
-             gen_paren_tbinop ctx e1;
+             let is_null e = (extract_expr e).eexpr = TConst TNull in
+             let gen_operand e =
+                 let e = extract_expr e in
+                 if (is_null e1 || is_null e2) && is_method_form_read e then gen_expr ctx e
+                 else gen_paren_tbinop ctx e
+             in
+             gen_operand e1;
              (match op with
               | Ast.OpNotEq -> print ctx " ~= ";
               | Ast.OpBoolAnd -> print ctx " and ";
               | Ast.OpBoolOr -> print ctx " or ";
               | _ -> print ctx " %s " (Ast.s_binop op));
-             gen_paren_tbinop ctx e2;
+             gen_operand e2;
          end;
     );
 
@@ -1724,7 +1752,7 @@ and gen_return ctx e eo wrap =
               print ctx "_hx_bind(";
               gen_value ctx e2;
               spr ctx ",";
-              gen_value ctx e;
+              gen_unconverted ctx e;
               spr ctx ")";
               close_ret ();
           | TBinop(OpAssign, e1, e2) ->

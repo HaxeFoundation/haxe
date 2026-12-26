@@ -28,6 +28,16 @@ private class Issue10089OptionalCallable {
 	}
 }
 
+private class Issue10089Holder {
+	public var callback:String->Void;
+
+	public function new(callback:String->Void) {
+		this.callback = callback;
+	}
+
+	public dynamic function method(arg:String):Void {}
+}
+
 class Issue10089 extends Test {
 	static var staticCallback:Null<String->Void>;
 
@@ -70,6 +80,53 @@ class Issue10089 extends Test {
 		params.callback("literal");
 		params.callback = other.callback;
 		params.callback("anon");
+	}
+
+	function testReadIntoValue() {
+		checkReadIntoValue({callback: arg -> forms.push(arg)});
+		eq(forms.join(","), "array,array element,constructor,literal,nested");
+	}
+
+	function checkReadIntoValue(params:Issue10089Params) {
+		forms = [];
+		final array = [params.callback, null];
+		array[0]("array");
+		array[1] = params.callback;
+		array[1]("array element");
+		new Issue10089Holder(params.callback).callback("constructor");
+		final literal:Issue10089Params = {callback: params.callback};
+		literal.callback("literal");
+		final nested = {params: {callback: literal.callback}};
+		nested.params.callback("nested");
+	}
+
+	function testDynamicMethod() {
+		checkDynamicMethod(new Issue10089Holder(null), {callback: arg -> forms.push(arg)}, true);
+		eq(forms.join(","), "array,map,returned,conditional,chain,chain anon,chain var");
+	}
+
+	function checkDynamicMethod(holder:Issue10089Holder, params:Issue10089Params, useAnon:Bool) {
+		forms = [];
+		final array:Array<String->Void> = [arg -> forms.push(arg)];
+		holder.method = array[0];
+		holder.method("array");
+		final map = ["key" => array[0]];
+		holder.method = map.get("key");
+		holder.method("map");
+		holder.method = getCallback();
+		holder.method("returned");
+		holder.method = useAnon ? params.callback : null;
+		holder.method("conditional");
+		params.callback = holder.method = holder.callback = getCallback();
+		holder.method("chain");
+		params.callback("chain anon");
+		holder.callback("chain var");
+	}
+
+	static var forms:Array<String> = [];
+
+	static function getCallback():String->Void {
+		return arg -> forms.push(arg);
 	}
 
 	#if lua
