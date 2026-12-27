@@ -306,10 +306,7 @@ and parse_type_decl ctx mode s =
 			end
 		| [ [%let n, p1 = parse_class_flags] ] ->
 			parse_class_content ctx doc meta c n p1 s
-		| [ (Kwd Typedef,p1); [%let name = type_name ctx]; [%let tl = parse_constraint_params ctx]; (Binop OpAssign,p2); [%let t = parse_complex_type_at ctx p2] ] ->
-			(match%parser s with
-			| [ (Semicolon,_) ] -> ()
-			| [ ] -> ());
+		| [ (Kwd Typedef,p1); [%let name = type_name ctx]; [%let tl = parse_constraint_params ctx]; (Binop OpAssign,p2); [%let t = parse_complex_type_at ctx p2]; [%let _s = semicolon ctx] ] ->
 			(ETypedef {
 				d_name = name;
 				d_doc = doc_from_string_opt doc;
