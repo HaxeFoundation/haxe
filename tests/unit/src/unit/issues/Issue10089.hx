@@ -100,10 +100,12 @@ class Issue10089 extends Test {
 		nested.params.callback("nested");
 	}
 
+	#if !php // can't call a function in an instance field through a structure
 	function testInstanceAsStructure() {
 		checkInstance(new Issue10089Holder(arg -> forms.push(arg)));
 		eq(forms.join(","), "call,local,array,literal,replaced");
 	}
+	#end
 
 	function checkInstance(params:Issue10089Params) {
 		forms = [];
@@ -117,12 +119,14 @@ class Issue10089 extends Test {
 		params.callback("replaced");
 	}
 
+	#if !(php || hl) // can't call every function in a field of a Dynamic object
 	function testDynamicObject() {
 		forms = [];
 		checkDynamicObject("anon", {callback: arg -> forms.push(arg)});
 		checkDynamicObject("instance", new Issue10089Holder(arg -> forms.push(arg)));
 		eq(forms.join(","), "anon,anon local,anon reflect,anon stored,anon set,instance,instance local,instance reflect,instance stored,instance set");
 	}
+	#end
 
 	function checkDynamicObject(name:String, object:Dynamic) {
 		object.callback(name);
