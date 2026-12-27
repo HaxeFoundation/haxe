@@ -349,6 +349,7 @@ CAMLprim value ml_ssl_ctx_set_verify_mode(value ctx, value mode) {
         case 0: vmode = SSL_VERIFY_NONE; break;
         case 1: vmode = SSL_VERIFY_NONE; break;
         case 2: vmode = SSL_VERIFY_PEER; break;
+        default: ml_ssl_raise_error_string("Unrecognised mode value"); break;
     }
     SSL_CTX_set_verify(Ssl_ctx_val(ctx), vmode, NULL);
 
