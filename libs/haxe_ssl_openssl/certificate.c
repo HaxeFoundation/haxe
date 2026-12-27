@@ -134,17 +134,17 @@ CAMLprim value ml_cert_get_subject(value crt, value vname) {
     const char *name = String_val(vname);
     int nid = OBJ_txt2nid(name);
 
-    X509_NAME *issuer = X509_get_subject_name(cert);
+    const X509_NAME *issuer = X509_get_subject_name(cert);
     int idx = X509_NAME_get_index_by_NID(issuer, nid, -1);
     if (idx < 0) {
         CAMLreturn(Val_none);
     }
 
-    X509_NAME_ENTRY *entry = X509_NAME_get_entry(issuer, idx);
+    const X509_NAME_ENTRY *entry = X509_NAME_get_entry(issuer, idx);
     if (!entry) {
       CAMLreturn(Val_none);
     }
-    ASN1_STRING *s = X509_NAME_ENTRY_get_data(entry);
+    const ASN1_STRING *s = X509_NAME_ENTRY_get_data(entry);
     if (!s) {
       CAMLreturn(Val_none);
     }
@@ -169,17 +169,17 @@ CAMLprim value ml_cert_get_issuer(value crt, value vname) {
     const char *name = String_val(vname);
     int nid = OBJ_txt2nid(name);
 
-    X509_NAME *issuer = X509_get_issuer_name(cert);
+    const X509_NAME *issuer = X509_get_issuer_name(cert);
     int idx = X509_NAME_get_index_by_NID(issuer, nid, -1);
     if (idx < 0) {
         CAMLreturn(Val_none);
     }
 
-    X509_NAME_ENTRY *entry = X509_NAME_get_entry(issuer, idx);
+    const X509_NAME_ENTRY *entry = X509_NAME_get_entry(issuer, idx);
     if (!entry) {
       CAMLreturn(Val_none);
     }
-    ASN1_STRING *s = X509_NAME_ENTRY_get_data(entry);
+    const ASN1_STRING *s = X509_NAME_ENTRY_get_data(entry);
     if (!s) {
       CAMLreturn(Val_none);
     }
