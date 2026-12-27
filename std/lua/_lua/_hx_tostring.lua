@@ -70,7 +70,11 @@ function _hx_tostring(obj, depth)
     elseif tstr == "table" then
         if obj.__enum__ ~= nil then
             return _hx_print_enum(obj, depth)
-        elseif obj.toString ~= nil and not _hx_is_array(obj) then return obj:toString()
+        elseif obj.toString ~= nil and not _hx_is_array(obj) then
+            -- a function that the object has itself is called without the object
+            local toString = _G.rawget(obj, 'toString')
+            if toString ~= nil then return toString() end
+            return obj:toString()
         elseif _hx_is_array(obj) then
             if obj.length > 5 then
                 return "[...]"

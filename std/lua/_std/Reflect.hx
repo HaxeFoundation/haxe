@@ -38,9 +38,9 @@ import lua.TableTools;
 			if (field == "length") {
 				return cast(o : String).length;
 			} else
-				return untyped String.prototype[field];
+				return untyped _hx_field(o, field);
 		} else {
-			return try o[field] catch (e:Dynamic) null;
+			return try _hx_field(o, field) catch (e:Dynamic) null;
 		}
 	}
 
@@ -69,18 +69,9 @@ import lua.TableTools;
 
 	public static function callMethod(o:Dynamic, func:haxe.Constraints.Function, args:Array<Dynamic>):Dynamic {
 		if (args == null || args.length == 0) {
-			return func(o);
-		} else {
-			var self_arg = false;
-			if (o != null && o.__name__ == null) {
-				self_arg = true;
-			}
-			return if (self_arg) {
-				func(o, lua.TableTools.unpack(cast args, 0, args.length - 1));
-			} else {
-				func(lua.TableTools.unpack(cast args, 0, args.length - 1));
-			}
+			return func();
 		}
+		return func(lua.TableTools.unpack(cast args, 0, args.length - 1));
 	}
 
 	public static function fields(o:Dynamic):Array<String> {

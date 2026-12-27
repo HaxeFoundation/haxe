@@ -43,9 +43,9 @@ class Issue10799 extends Test {
 		exc(() -> untyped __lua__("self.bar(3)"));
 		this.myField = x -> x * 2;
 		this.bar = this.myField;
-		eq(6, untyped __lua__("self:bar(3)"));
+		eq(6, untyped __lua__("self.bar(3)"));
 		this.baz = this.bar;
-		eq(6, untyped __lua__("self:baz(3)"));
+		eq(6, untyped __lua__("self.baz(3)"));
 
 		var localVar = this.myField;
 		lua.Lua.assert(localVar);
@@ -68,12 +68,12 @@ class Issue10799 extends Test {
 			fromMethod: this.bar,
 		});
 
-		exc(() -> untyped __lua__("anon.fromField(3)"));
-		eq(6, untyped __lua__("anon:fromField(3)"));
-		exc(() -> untyped __lua__("anon.fromStatic(3)"));
-		eq(9, untyped __lua__("anon:fromStatic(3)"));
-		exc(() -> untyped __lua__("anon.fromMethod(3)"));
-		eq(6, untyped __lua__("anon:fromMethod(3)"));
+		exc(() -> untyped __lua__("anon:fromField(3)")); // called with the object
+		eq(6, untyped __lua__("anon.fromField(3)"));
+		exc(() -> untyped __lua__("anon:fromStatic(3)")); // called with the object
+		eq(9, untyped __lua__("anon.fromStatic(3)"));
+		exc(() -> untyped __lua__("anon:fromMethod(3)")); // called with the object
+		eq(6, untyped __lua__("anon.fromMethod(3)"));
 	}
 	#end
 }
