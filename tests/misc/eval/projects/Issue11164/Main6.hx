@@ -1,2 +1,2 @@
-typedef Foo = Array<String, default>
+typedef Foo = Array<String, default>;
 function main() {}
