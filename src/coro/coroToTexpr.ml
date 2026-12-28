@@ -113,7 +113,7 @@ let handle_locals ctx cls params states tf_args econtinuation =
 	(* Added to the class later, see Coro.create_continuation_class. *)
 	Hashtbl.replace used_field_names "_hx_captured" ();
 	let rec is_inherited_field c name =
-		PMap.mem name c.cl_fields || match c.cl_super with
+		PMap.mem name (TAccess.Members.fields c) || match (TAccess.Header.super c) with
 			| Some (csup, _) -> is_inherited_field csup name
 			| None -> false
 	in
@@ -258,7 +258,7 @@ let handle_locals ctx cls params states tf_args econtinuation =
    not be the case if it was loaded from a cache built with different defines. *)
 let find_stack_trace_field cont name p =
 	try
-		PMap.find name cont.base_continuation_class.cl_fields
+		PMap.find name (TAccess.Members.fields cont.base_continuation_class)
 	with Not_found ->
 		Error.raise_typing_error (Printf.sprintf "haxe.coro.BaseContinuation has no field %s, was it compiled without -D coro.stack-traces?" name) p
 
@@ -436,7 +436,7 @@ let block_to_texpr_coroutine ctx cb cont cls params tf_args exprs p stack_item_i
 	let get_caught,unwrap_exception = match com.basic.texception with
 		| TInst(c,_) ->
 			let unwrap =
-				let cf = PMap.find "unwrap" c.cl_fields in
+				let cf = PMap.find "unwrap" (TAccess.Members.fields c) in
 				(fun e ->
 					let e = b#instance_field e c [] cf cf.cf_type in
 					b#call e [] com.basic.tany

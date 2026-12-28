@@ -35,7 +35,6 @@ module Stats = struct
 	type t = {
 		s_files_parsed : int ref;
 		s_modules_typed : int ref;
-		s_modules_restored : int ref;
 		s_classes_built : int ref;
 		s_methods_typed : int ref;
 		s_macros_called : int ref;
@@ -45,7 +44,6 @@ module Stats = struct
 		{
 			s_files_parsed = ref 0;
 			s_modules_typed = ref 0;
-			s_modules_restored = ref 0;
 			s_classes_built = ref 0;
 			s_methods_typed = ref 0;
 			s_macros_called = ref 0;
@@ -108,7 +106,7 @@ end
 class file_keys = object(self)
 	val cache = Hashtbl.create 0
 
-	method get file =
+	method get file = TypingLock.protect_leaf @@ fun () ->
 		try
 			Hashtbl.find cache file
 		with Not_found ->
@@ -116,9 +114,12 @@ class file_keys = object(self)
 			Hashtbl.add cache file key;
 			key
 
-	method generate_virtual mpath step =
+	(* The file of a module defined by a macro. A module path is defined at most
+	   once per context, so the name does not depend on the order in which macros
+	   define modules, nor on the compilation (cold or through the server). *)
+	method generate_virtual mpath =
 		let base = match fst mpath with | [] -> "." | pack -> ExtLib.String.join "/" pack in
-		Printf.sprintf "%s/%s_%i" base (snd mpath) step
+		Printf.sprintf "%s/%s" base (snd mpath)
 
 end
 
@@ -355,7 +356,6 @@ and context = {
 	(* misc *)
 	mutable basic : basic_types;
 	memory_marker : float array;
-	mutable hxb_reader_api : HxbReaderApi.hxb_reader_api option;
 	hxb_reader_stats : HxbReader.hxb_reader_stats;
 	mutable hxb_writer_config : HxbWriterConfig.t option;
 }
@@ -391,6 +391,7 @@ let to_gctx com = {
 	std = com.std;
 	timer_ctx = com.timer_ctx;
 	pool = com.sctx.pool;
+	is_server = com.sctx.is_server;
 }
 let enter_stage com stage =
 	(* print_endline (Printf.sprintf "Entering stage %s" (s_compiler_stage stage)); *)
@@ -404,7 +405,7 @@ let ignore_error com =
 let module_warning com m w options msg p =
 	if com.display.dms_full_typing then begin
 		let cm = make_message com.is_macro_context msg p 0 (MKWarning(w, options)) in
-		DynArray.add m.m_extra.m_cache_bound_objects (Message cm)
+		TypingLock.protect_leaf (fun () -> DynArray.add m.m_extra.m_cache_bound_objects (Message cm))
 	end;
 	com.warning w options msg p
 
@@ -825,13 +826,62 @@ let create sctx request_scope part_scope display_mode =
 		parser_cache = new hashtbl_lookup;
 		overload_cache = new hashtbl_lookup;
 		is_macro_context = false;
-		hxb_reader_api = None;
 		hxb_reader_stats = HxbReader.create_hxb_reader_stats ();
 		hxb_writer_config = None;
 	} in
 	com
 
-let is_diagnostics com = match com.part_scope.report_mode with
+(* Settings overridden for the dynamic extent of a computation, local to the
+   domain running it. *)
+
+let error_ext_overrides : (context,Error.error -> unit) DomainLocal.Scoped.t = DomainLocal.Scoped.create ()
+
+(* The error handler in effect for [com] in the current domain. *)
+let error_ext com = match DomainLocal.Scoped.find error_ext_overrides com with
+	| Some f -> f
+	| None -> com.error_ext
+
+(* Handles the errors of [com] with [f] until the returned function is called. *)
+let push_error_ext com f = DomainLocal.Scoped.push error_ext_overrides com f
+
+let report_mode_overrides : (part_scope,report_mode) DomainLocal.Scoped.t = DomainLocal.Scoped.create ()
+
+let report_mode com = match DomainLocal.Scoped.find report_mode_overrides com.part_scope with
+	| Some m -> m
+	| None -> com.part_scope.report_mode
+
+(* Context.setVolatile: the checks of the volatile macros
+   expanded in a module (None: always typed again), for the version of the
+   module that registered them (its extra). *)
+let volatile_checks : (path,(module_def_extra * (unit -> bool) option list)) Hashtbl.t = Hashtbl.create 0
+let volatile_checks_mutex = Mutex.create ()
+
+let add_volatile_check m check =
+	Mutex.protect volatile_checks_mutex (fun () ->
+		let l = match Hashtbl.find_opt volatile_checks m.m_path with
+			| Some (extra,l) when extra == m.m_extra -> l
+			| _ -> []
+		in
+		Hashtbl.replace volatile_checks m.m_path (m.m_extra,check :: l)
+	)
+
+(* Whether the volatile macros of the module of [extra] must run again: a
+   macro without check, or a check that says so (or fails). *)
+let volatile_changed path extra =
+	let checks = Mutex.protect volatile_checks_mutex (fun () ->
+		match Hashtbl.find_opt volatile_checks path with
+		| Some (extra',l) when extra' == extra -> l
+		| _ -> [None]
+	) in
+	List.exists (function None -> true | Some f -> (try f () with _ -> true)) checks
+
+let message_capture_overrides : (part_scope,Message.t list ref option) DomainLocal.Scoped.t = DomainLocal.Scoped.create ()
+
+let message_capture com = match DomainLocal.Scoped.find message_capture_overrides com.part_scope with
+	| Some c -> c
+	| None -> com.part_scope.message_capture
+
+let is_diagnostics com = match report_mode com with
 	| RMDiagnostics _ -> true
 	| _ -> false
 
@@ -848,24 +898,21 @@ let has_error_to_report com =
 	com.part_scope.has_error && (is_compilation com || com.part_scope.messages <> [])
 
 let activate_message_capture com buf =
-	let old_capture = com.part_scope.message_capture in
-	let old_hook = !lazy_force_hook in
-	com.part_scope.message_capture <- Some buf;
-	lazy_force_hook := (fun f ->
-		let saved = com.part_scope.message_capture in
-		com.part_scope.message_capture <- None;
-		let r = (try f () with exc -> com.part_scope.message_capture <- saved; raise exc) in
-		com.part_scope.message_capture <- saved;
-		r
+	let restore_capture = DomainLocal.Scoped.push message_capture_overrides com.part_scope (Some buf) in
+	let old_hook = DomainLocal.get lazy_force_hook in
+	(* forcing a lazy type types another field: its messages are not captured *)
+	DomainLocal.set lazy_force_hook (fun f ->
+		let restore = DomainLocal.Scoped.push message_capture_overrides com.part_scope None in
+		Std.finally restore f ()
 	);
 	(fun () ->
-		com.part_scope.message_capture <- old_capture;
-		lazy_force_hook := old_hook
+		restore_capture ();
+		DomainLocal.set lazy_force_hook old_hook
 	)
 
 let commit_captured_messages com (buf : Message.t list) =
 	List.iter (fun cm ->
-		match com.part_scope.message_capture with
+		match message_capture com with
 		| Some parent ->
 			parent := cm :: !parent
 		| None ->
@@ -874,9 +921,7 @@ let commit_captured_messages com (buf : Message.t list) =
 	) (List.rev buf)
 
 let disable_report_mode com =
-	let old = com.part_scope.report_mode in
-	com.part_scope.report_mode <- RMNone;
-	(fun () -> com.part_scope.report_mode <- old)
+	DomainLocal.Scoped.push report_mode_overrides com.part_scope RMNone
 
 let log com str =
 	if com.verbose then CompilerIo.write_out com.request_scope.io (str ^ "\n")
@@ -970,7 +1015,6 @@ let clone com is_macro_context =
 		parser_cache = new hashtbl_lookup;
 		overload_cache = new hashtbl_lookup; (* ! *)
 		is_macro_context = is_macro_context;
-		hxb_reader_api = None;
 		hxb_reader_stats = HxbReader.create_hxb_reader_stats ();
 	}
 
@@ -1065,7 +1109,7 @@ let set_custom_target com name path =
 		raise (Arg.Bad (Printf.sprintf "--custom-target name %s may only contain alphanumeric or underscore characters" name))
 
 let add_feature com f =
-	Hashtbl.replace com.features f true
+	TypingLock.protect_leaf (fun () -> Hashtbl.replace com.features f true)
 
 let has_dce com =
 	(try defined_value com Define.Dce <> "no" with Not_found -> false)
@@ -1083,7 +1127,7 @@ let is_directly_used com meta =
 
 let rec has_feature com f =
 	try
-		Hashtbl.find com.features f
+		TypingLock.protect_leaf (fun () -> Hashtbl.find com.features f)
 	with Not_found ->
 		if com.types = [] then not (has_dce com) else
 		match List.rev (ExtString.String.nsplit f ".") with
@@ -1113,7 +1157,7 @@ let rec has_feature com f =
 			with Not_found ->
 				false
 			) in
-			Hashtbl.add com.features f r;
+			TypingLock.protect_leaf (fun () -> Hashtbl.add com.features f r);
 			r
 
 let allow_package ctx s =
@@ -1141,22 +1185,28 @@ let hash f =
 	done;
 	if Sys.word_size = 64 then Int32.to_int (Int32.shift_right (Int32.shift_left (Int32.of_int !h) 1) 1) else !h
 
-let add_diagnostics_message ?(depth = 0) ?(diagnostics_kind = MessageKind.DKCompilerMessage) com s p message_kind =
+let add_diagnostics_message ?(depth = 0) ?(diagnostics_kind = MessageKind.DKCompilerMessage) com s p message_kind = TypingLock.protect_leaf @@ fun () ->
 	let cm = make_diagnostic com.is_macro_context diagnostics_kind (JString s) p depth message_kind in
-	match com.part_scope.message_capture with
+	match message_capture com with
 	| Some buf ->
 		buf := cm :: !buf
 	| None ->
 		if message_kind_severity message_kind = MessageSeverity.Error then com.part_scope.has_error <- true;
 		com.part_scope.messages <- cm :: com.part_scope.messages
 
+(* Number of errors reported so far by the current domain (all compilations), to tell whether a step
+   reported an error: e.g. a field whose typing failed is not also reported as
+   having an unresolved type (no cascading errors). *)
+let reported_errors = DomainLocal.make (fun () -> 0)
+
 let display_error_ext com err =
+	DomainLocal.set reported_errors (DomainLocal.get reported_errors + 1);
 	if is_diagnostics com then begin
 		Error.recurse_error (fun depth err ->
 			add_diagnostics_message ~depth com (Error.error_msg err.err_message) err.err_pos MKError;
 		) err;
 	end else
-		com.error_ext err
+		error_ext com err
 
 let display_error com ?(sub:macro_error list = []) msg pos =
 	display_error_ext com (convert_error {msg; pos; sub})

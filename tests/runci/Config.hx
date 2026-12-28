@@ -22,6 +22,7 @@ class Config {
 	static public final hlcodeDir = Path.join([cwd, "hlcode"]);
 	// this stands for third-party, but I've always wanted a party directory
 	static public final partyDir = Path.join([cwd, "party"]);
+	// annotated for the Haxe 6 field typing rules
 	static public final hxcoroVersion = "master";
 
 	static public function getMiscSubDir(...subDir:String)

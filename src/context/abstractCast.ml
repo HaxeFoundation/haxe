@@ -5,7 +5,8 @@ open Type
 open Typecore
 open Error
 
-let cast_stack = new_rec_stack()
+(* the implicit casts being typed by the current domain *)
+let cast_stack_key = Domain.DLS.new_key new_rec_stack
 
 
 let rec make_static_call ctx c cf a pl args t p =
@@ -27,6 +28,7 @@ let rec make_static_call ctx c cf a pl args t p =
 		CallUnification.make_static_call_better ctx c cf pl args t p
 
 and do_check_cast ctx uctx tleft eright p =
+	let cast_stack = Domain.DLS.get cast_stack_key in
 	let recurse cf f =
 		(*
 			Without this special check for macro @:from methods we will always get "Recursive implicit cast" error
@@ -88,13 +90,13 @@ and do_check_cast ctx uctx tleft eright p =
 						loop2 a.a_to
 					end
 				| TInst(c,tl), TFun _ when has_class_flag c CFunctionalInterface ->
-					let cf = match TClass.get_singular_interface_field c.cl_ordered_fields with
+					let cf = match TClass.get_singular_interface_field (TAccess.Members.ordered_fields c) with
 						| None -> raise Not_found
 						| Some cf -> cf
 					in
 					let map = apply_params c.cl_params tl in
 					let monos = Monomorph.spawn_constrained_monos map cf.cf_params in
-					unify_raise_custom native_unification_context eright.etype (map (apply_params cf.cf_params monos cf.cf_type)) p;
+					unify_raise_custom (native_unification_context ()) eright.etype (map (apply_params cf.cf_params monos cf.cf_type)) p;
 					if has_mono tright then raise_typing_error ("Cannot use this function as a functional interface because it has unknown types: " ^ (s_type (print_context()) tright)) p;
 					(* Wrap the function expression in a TCast to the SAM type so
 					   the SAM TInst lives in the typed AST. Without this the
@@ -164,7 +166,7 @@ let find_array_read_access_raise ctx a pl e1 p =
 				end
 			| _ -> loop cfl
 	in
-	loop a.a_array
+	loop (TAccess.Members.abstract a).a_array
 
 let find_array_write_access_raise ctx a pl e1 e2  p =
 	let rec loop cfl =
@@ -185,7 +187,7 @@ let find_array_write_access_raise ctx a pl e1 e2  p =
 				end
 			| _ -> loop cfl
 	in
-	loop a.a_array
+	loop (TAccess.Members.abstract a).a_array
 
 let find_array_read_access ctx a tl e1 p =
 	try
@@ -231,7 +233,7 @@ let find_to_field uctx b ab tl =
 				loop cfl
 			end
 	in
-	loop ab.a_to_field
+	loop (TAccess.Members.abstract ab).a_to_field
 
 let find_multitype_specialization' platform a pl p =
 	let uctx = default_unification_context () in
@@ -282,7 +284,7 @@ let handle_abstract_casts (scom : SafeCom.t) e =
 				| TAbstract({a_impl = Some c; a_this},tl) ->
 					let e1' = loop e1 in
 					begin try
-						let cf = PMap.find "toString" c.cl_statics in
+						let cf = PMap.find "toString" (TAccess.Members.statics c) in
 						(* @:multiType rewrites change the argument to the underlying type; cast back so toString gets the abstract type *)
 						let e1 = if fast_eq e1'.etype e1.etype then e1' else mk_cast e1' e1.etype e1'.epos in
 						let call e1 = ExceptionFunctions.make_static_call scom c cf [e1] scom.basic.tstring e.epos in
@@ -362,7 +364,7 @@ let handle_abstract_casts (scom : SafeCom.t) e =
 							(* quick_field raises Not_found if m is an abstract, we have to replicate the 'using' call here *)
 							match follow m with
 							| TAbstract({a_impl = Some c},pl) ->
-								let cf = PMap.find fname c.cl_statics in
+								let cf = TAccess.Members.find_static c fname in
 								ExceptionFunctions.make_static_call scom c cf  (e2 :: el) e.etype e.epos
 							| _ -> raise Not_found
 						end

@@ -92,13 +92,24 @@ let create_context_from_part (sctx : ServerCompilationContext.t) (request_scope 
 let entry sctx request_scope (request_args : Args.request_args) =
 	let curdir = Unix.getcwd () in
 	let has_display = request_args.display_arg <> None in
+	NodeGraph.display_request := has_display;
 	let rec loop = function
 		| [] ->
 			0
 		| part :: rest ->
 			Vfs.reset_cwd ();
 			let com = create_context_from_part sctx request_scope has_display (rest <> []) part in
-			let code = Compiler.compile_ctx sctx com in
+			let rec compile com =
+				try
+					Compiler.compile_ctx sctx com
+				with NodeGraph.Retry ->
+					(* early cutoff assumed a node unchanged, and it changed *)
+					ServerMessage.message "Compiling again: a node assumed unchanged changed";
+					Unix.chdir curdir;
+					Vfs.reset_cwd ();
+					compile (create_context_from_part sctx request_scope has_display (rest <> []) part)
+			in
+			let code = Std.finally NodeGraph.end_compilation compile com in
 			Unix.chdir curdir;
 			if code = 0 && rest <> [] && not has_display then
 				loop rest

@@ -1,0 +1,48 @@
+# The macros of a compilation that failed in Context.error leave nothing behind:
+# a type defined by an initialization macro still depends on the module of this
+# macro, although the interpreter is kept.
+=== initial
+@args --macro Init.run()
+@expect-error Build failed
+--- Main.hx
+@:build(Fail.build())
+class Main {
+	static function main() {
+		trace(Gen.hello());
+	}
+}
+--- Fail.hx
+class Fail {
+	public static function build():Array<haxe.macro.Expr.Field> {
+		haxe.macro.Context.error("Build failed", haxe.macro.Context.currentPos());
+		return null;
+	}
+}
+--- Init.hx
+import haxe.macro.Context;
+class Init {
+	public static function run() {
+		Context.onAfterInitMacros(define);
+	}
+	static function define() {
+		Context.defineType(macro class Gen {
+			public static function hello() return "gen";
+		});
+	}
+}
+
+=== the build no longer fails
+@expect-output gen
+--- Fail.hx
+class Fail {
+	public static function build():Array<haxe.macro.Expr.Field> {
+		return null;
+	}
+}
+
+=== the type is no longer defined
+@expect-error Gen
+--- Init.hx
+class Init {
+	public static function run() {}
+}

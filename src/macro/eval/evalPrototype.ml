@@ -38,12 +38,30 @@ let eval_expr ctx kind e =
 		Std.finally (fun _ -> pop_environment ctx env) f env
 	) e.Type.epos
 
+(* The recorder of the executions of field [cf] of [c] (macro context). An
+   inherited constructor is the one of the class declaring it. *)
+let exec_recorder ctx c cf =
+	if not ctx.is_macro then None else
+	let rec owner c cf = match c.cl_super with
+		| Some (csup,_) when has_class_field_flag cf CfInheritedConstructor ->
+			(match csup.cl_constructor with Some cf' -> owner csup cf' | None -> c,cf)
+		| _ -> c,cf
+	in
+	let c,cf = if DepRecord.is_constructor c cf then owner c cf else c,cf in
+	DepRecord.exec_recorder (DepRecord.field_key c cf) "exec"
+
+(* [f], recorded by [recorder] each time it is called. *)
+let recording recorder f = match recorder with
+	| None -> f
+	| Some r -> (fun vl -> r (DomainLocal.get current_epoch); f vl)
+
 (* Creates constructor function for class [c], if it has a constructor. *)
 let create_constructor ctx c =
 	match c.cl_constructor with
-	| Some {cf_expr = Some {eexpr = TFunction tf; epos = pos}} when not (has_class_flag c CExtern) ->
+	| Some ({cf_expr = Some {eexpr = TFunction tf; epos = pos}} as cf) when not (has_class_flag c CExtern) ->
 		let key = path_hash c.cl_path in
-		let v = AtomicLazy.from_fun (fun () -> vfunction (jit_tfunction ctx key key_new tf false pos)) in
+		let on_call = exec_recorder ctx c cf in
+		let v = AtomicLazy.from_fun (fun () -> vfunction (recording on_call (jit_tfunction ctx key key_new tf false pos))) in
 		ctx.constructors <- IntMap.add key v ctx.constructors;
 	| _ ->
 		()
@@ -166,6 +184,17 @@ module PrototypeBuilder = struct
 			pparent = pctx.parent;
 			pkind = pctx.kind;
 			pvalue = vnull;
+			pinitializing = false;
+			pexec = [];
+			pdomain_seen = [||];
+			preset = [||];
+			presettable = [||];
+			pshared = [||];
+			pdomain = [||];
+			pdomain_gen = [||];
+			pdomain_epoch = [||];
+			pvolatile = [||];
+			pfrozen = [||];
 		} in
 		proto.pvalue <- vprototype proto;
 		(* Register the prototype. *)
@@ -189,8 +218,10 @@ let is_persistent cf =
 let create_static_prototype ctx mt =
 	let path = (t_infos mt).mt_path in
 	let key = path_hash path in
-	let com = if ctx.is_macro then ctx.curapi.MacroApi.get_macro_com() else ctx.curapi.MacroApi.get_com() in
+	let com = if ctx.is_macro then (EvalContext.curapi ctx).MacroApi.get_macro_com() else (EvalContext.curapi ctx).MacroApi.get_com() in
 	let meta = Texpr.build_metadata com.Common.basic mt in
+	(* the initializers an expansion reading the variables depends on *)
+	let recorders = ref [] in
 	let o = match mt with
 	| TClassDecl c ->
 		let pparent = match c.cl_super with
@@ -208,15 +239,34 @@ let create_static_prototype ctx mt =
 		if not (has_class_flag c CExtern) then List.iter (fun cf -> match cf.cf_kind,cf.cf_expr with
 			| Method _,Some {eexpr = TFunction tf; epos = pos} ->
 				let name = hash cf.cf_name in
-				PrototypeBuilder.add_proto_field pctx name (AtomicLazy.from_fun (fun () -> vstatic_function (jit_tfunction ctx key name tf true pos)));
+				let on_call = exec_recorder ctx c cf in
+				PrototypeBuilder.add_proto_field pctx name (AtomicLazy.from_fun (fun () -> vstatic_function (recording on_call (jit_tfunction ctx key name tf true pos))));
 			| Var _,Some e ->
 				let name = hash cf.cf_name in
 				PrototypeBuilder.add_proto_field pctx name (AtomicLazy.from_val vnull);
 				let i = DynArray.length pctx.PrototypeBuilder.fields - 1 in
 				let persistent = is_persistent cf in
-				DynArray.add delays (persistent,(fun proto ->
-					proto.pfields.(i) <- (match eval_expr ctx (EKMethod(key,name)) e with Some e -> e | None -> vnull)
-				))
+				let field_path = s_type_path path ^ "." ^ cf.cf_name in
+				let record = exec_recorder ctx c cf in
+				if not persistent then Option.may (fun r -> recorders := r :: !recorders) record;
+				(* when the types are added, then again for every compilation of the
+				   server (see [static_prototypes#reset]) *)
+				let init set proto =
+					Option.may (fun r -> r (DomainLocal.get current_epoch)) record;
+					let old = DomainLocal.get DepRecord.current_static in
+					DomainLocal.set DepRecord.current_static (Some field_path);
+					set proto i (Std.finally (fun () -> DomainLocal.set DepRecord.current_static old) (fun () ->
+						match eval_expr ctx (EKMethod(key,name)) e with Some e -> e | None -> vnull
+					) ())
+				in
+				DynArray.add delays (persistent,i,init (fun proto i v -> proto.pfields.(i) <- v),init set_static)
+			| Var _,None when is_physical_field cf ->
+				PrototypeBuilder.add_proto_field pctx (hash cf.cf_name) (AtomicLazy.from_val vnull);
+				let i = DynArray.length pctx.PrototypeBuilder.fields - 1 in
+				(* initialized again to its initial value, which the native part of
+				   the standard library may have given *)
+				let initial = ref vnull in
+				DynArray.add delays (is_persistent cf,i,(fun proto -> initial := proto.pfields.(i)),(fun proto -> set_static proto i !initial))
 			| _,None when is_physical_field cf ->
 				PrototypeBuilder.add_proto_field pctx (hash cf.cf_name) (AtomicLazy.from_val vnull);
 			|  _ ->
@@ -224,7 +274,14 @@ let create_static_prototype ctx mt =
 		) fields;
 		begin match TClass.get_cl_init c with
 			| None -> ()
-			| Some e -> DynArray.add delays (false,(fun _ -> ignore(eval_expr ctx (EKMethod(key,key___init__)) e)))
+			| Some e ->
+				let record = if ctx.is_macro then DepRecord.exec_recorder (s_type_path c.cl_path) "exec-init" else None in
+				Option.may (fun r -> recorders := r :: !recorders) record;
+				let init _ =
+					Option.may (fun r -> r (DomainLocal.get current_epoch)) record;
+					ignore(eval_expr ctx (EKMethod(key,key___init__)) e)
+				in
+				DynArray.add delays (false,-1,init,init)
 		end;
 		PrototypeBuilder.finalize pctx,(DynArray.to_list delays)
 	| TEnumDecl en ->
@@ -253,6 +310,7 @@ let create_static_prototype ctx mt =
 	| _ ->
 		die "" __LOC__
 	in
+	(fst (fst o)).pexec <- !recorders;
 	let rec loop v name path = match path with
 		| [] ->
 			set_field v (hash name) (vprototype (fst (fst o)))
@@ -283,7 +341,8 @@ let create_instance_prototype ctx c =
 	else List.iter (fun cf -> match cf.cf_kind,cf.cf_expr with
 		| Method meth,Some {eexpr = TFunction tf; epos = pos} ->
 			let name = hash cf.cf_name in
-			let v = AtomicLazy.from_fun (fun () -> vfunction (jit_tfunction ctx key name tf false pos)) in
+			let on_call = exec_recorder ctx c cf in
+			let v = AtomicLazy.from_fun (fun () -> vfunction (recording on_call (jit_tfunction ctx key name tf false pos))) in
 			(* an overriding dynamic method only changes the initial value of the parent's field *)
 			if meth = MethDynamic then
 				if has_class_field_flag cf CfOverride then PrototypeBuilder.override_instance_field pctx name v
@@ -301,8 +360,13 @@ let create_instance_prototype ctx c =
 	) fields;
 	PrototypeBuilder.finalize pctx
 
+(* The prototypes of the anonymous objects are created by the domains running
+   macros: their cache is protected. *)
+let object_mutex = Mutex.create ()
+
 let get_object_prototype ctx l =
 	let l = List.sort (fun (i1,_) (i2,_) -> if i1 = i2 then 0 else if i1 < i2 then -1 else 1) l in
+	Mutex.protect object_mutex @@ fun () ->
 	let name =
 		let ids = List.map fst l in
 		try
@@ -326,19 +390,28 @@ let get_object_prototype ctx l =
 	proto,l
 
 let add_types ctx types ready =
+	(* The types are known by the interpreter once their prototypes are made: an
+	   error before (in [ready], or making a prototype) leaves the types of the
+	   call unknown, and the next compilation reusing the interpreter adds them
+	   again (it would skip a type of a module not typed again, whose prototype
+	   was never made). *)
+	let added = ref [] in
+	let forget () = List.iter (fun key -> ctx.type_cache <- IntMap.remove key ctx.type_cache) !added in
+	let fl_static_init = try
 	let new_types = List.filter (fun mt ->
 		let inf = Type.t_infos mt in
 		let key = path_hash inf.mt_path in
 		try
-			let inf' = t_infos (IntMap.find key ctx.type_cache) in
-			if inf'.mt_module.m_id <> inf.mt_module.m_id then raise Not_found;
+			let _,m_id = IntMap.find key ctx.type_cache in
+			if m_id <> inf.mt_module.m_id then raise Not_found;
 			false
 		with Not_found ->
 			ctx.instance_prototypes <- IntMap.remove key ctx.instance_prototypes;
 			ctx.static_prototypes#remove key;
 			ctx.constructors <- IntMap.remove key ctx.constructors;
 			ready mt;
-			ctx.type_cache <- IntMap.add key mt ctx.type_cache;
+			ctx.type_cache <- IntMap.add key (mt,inf.mt_module.m_id) ctx.type_cache;
+			added := key :: !added;
 			if ctx.debug.support_debugger then begin
 				let file_key = hash (Path.UniqueKey.lazy_path inf.mt_module.m_extra.m_file) in
 				if not (IntHashtbl.mem ctx.debug.breakpoints file_key) then begin
@@ -388,11 +461,26 @@ let add_types ctx types ready =
 		| [] -> ()
 		| _ ->
 			DynArray.add fl_static_init (proto,delays);
-			let non_persistent_delays = ExtList.List.filter_map (fun (persistent,f) -> if not persistent then Some f else None) delays in
+			let non_persistent_delays = ExtList.List.filter_map (fun (persistent,_,_,f) -> if not persistent then Some f else None) delays in
 			ctx.static_prototypes#add_init proto non_persistent_delays;
+			(* static isolation is for macros only, not for the interpreted program *)
+			if ctx.is_macro then begin
+				set_isolated_statics proto
+					(Array.of_list (ExtList.List.filter_map (fun (persistent,i,_,_) -> if persistent || i < 0 then None else Some i) delays))
+					(Array.of_list (ExtList.List.filter_map (fun (persistent,i,_,_) -> if persistent && i >= 0 then Some i else None) delays))
+			end
 	) fl_static;
+	fl_static_init
+	with e ->
+		forget ();
+		raise e
+	in
 	(* 4. Initialize static fields. *)
-	DynArray.iter (fun (proto,delays) -> List.iter (fun (_,f) -> f proto) delays) fl_static_init
+	let init () = DynArray.iter (fun (proto,delays) -> List.iter (fun (_,_,first,_) -> first proto) delays) fl_static_init in
+	if ctx.is_macro then
+		initialize_statics (DynArray.fold_right (fun (proto,_) acc -> proto :: acc) fl_static_init []) init
+	else
+		init ()
 
 let add_types ctx types ready =
 	Timer.time ctx.timer_ctx [(if ctx.is_macro then "macro" else "interp");"add_types"] (add_types ctx types) ready

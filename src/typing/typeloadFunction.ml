@@ -34,7 +34,11 @@ let save_field_state ctx =
 	)
 
 let type_function_params ctx fd host fname =
-	Typeload.type_type_params ctx host ([],fname) fd.f_params
+	let graft = match host with
+		| TPHMethod | TPHConstructor -> Graft.type_params_of_field ctx.c.curclass ctx.f.curfield
+		| _ -> None
+	in
+	Typeload.type_type_params ?graft ctx host ([],fname) fd.f_params
 
 let type_function ctx (args : function_arguments) ret e do_display p =
 	ctx.e.ret <- ret;
@@ -110,7 +114,7 @@ let type_function ctx (args : function_arguments) ret e do_display p =
 	let e = if ctx.e.curfun <> FunConstructor then
 		e
 	else begin
-		delay ctx.g PForce (fun () -> TypeloadCheck.check_final_vars ctx e);
+		add_program_check ctx.g (fun () -> TypeloadCheck.check_final_vars ctx e);
 		match has_super_constr() with
 		| Some (was_forced,t_super) ->
 			(try
@@ -197,14 +201,36 @@ let add_constructor ctx_c c force_constructor p =
 	match constructor with
 	| Some(cfsup,csup,cparams) when not (has_class_flag c CExtern) ->
 		let cf = mk_field "new" cfsup.cf_type p null_pos in
+		add_class_field_flag cf CfInheritedConstructor;
 		cf.cf_kind <- cfsup.cf_kind;
 		cf.cf_params <- cfsup.cf_params;
 		cf.cf_meta <- List.filter (fun (m,_,_) -> m = Meta.CompilerGenerated) cfsup.cf_meta;
-		let t = spawn_monomorph ctx_c p in
-		let r = make_lazy ctx_c.g t (fun () ->
+		(* the type declared by the parent does not need the body of its constructor,
+		   which may create instances of [c] *)
+		let declared = match cfsup.cf_kind,cfsup.cf_type with
+			| Method MethNormal,TFun (args,ret) when is_full_type cfsup.cf_type ->
+				let map = apply_params csup.cl_params cparams in
+				let args = List.map (fun (n,o,t) ->
+					let is_string = match follow t with TInst ({cl_path = [],"String"},_) -> true | _ -> false in
+					let t = if not o || ctx_c.com.platform <> Cpp then t
+						else if is_string then begin
+							(* its default value is copied *)
+							DepRecord.record_generic_instance csup;
+							t
+						end else if is_explicit_null t then t
+						else ctx_c.t.tnull t
+					in
+					n,o,map t
+				) args in
+				Some (TFun (args,map ret))
+			| _ ->
+				None
+		in
+		let t = match declared with Some t -> t | None -> spawn_monomorph ctx_c p in
+		let type_body () =
 			let ctx = TyperManager.clone_for_field ctx_c cf cf.cf_params in
-			ignore (follow cfsup.cf_type); (* make sure it's typed *)
-			List.iter (fun cf -> ignore (follow cf.cf_type)) cf.cf_overloads;
+			force_field_body cfsup; (* make sure it's typed *)
+			List.iter (fun cf -> force_field_body cf) cf.cf_overloads;
 			let map_arg (v,def) =
 				(*
 					let's optimize a bit the output by not always copying the default value
@@ -246,11 +272,18 @@ let add_constructor ctx_c c force_constructor p =
 				tf_expr = super_call;
 			}) (TFun (List.map (fun (v,c) -> v.v_name, c <> None, v.v_type) vars,ctx.t.tvoid)) p in
 			cf.cf_expr <- Some constr;
-			cf.cf_type <- t;
 			unify ctx t constr.etype p;
+			cf.cf_type <- t;
 			t
-		) "add_constructor" in
-		cf.cf_type <- TLazy r;
+		in
+		begin match declared with
+		| Some t ->
+			cf.cf_type <- t;
+			set_pending_body cf (fun () -> Std.finally (fun () -> body_done cf) (fun () -> ignore(type_body ())) ());
+			add_program_check ctx_c.g (fun () -> force_field_body cf)
+		| None ->
+			cf.cf_type <- TLazy (make_lazy ctx_c.g t type_body "add_constructor")
+		end;
 		c.cl_constructor <- Some cf;
 	| _ when force_constructor ->
 		let constr = mk (TFunction {

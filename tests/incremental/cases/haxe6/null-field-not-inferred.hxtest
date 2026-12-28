@@ -1,0 +1,11 @@
+# `var x = null` cannot be inferred from other fields.
+=== initial
+@expect-error cache
+--- Main.hx
+class Main {
+	static var cache = null;
+	static function main() {
+		cache = "value";
+		trace(cache);
+	}
+}

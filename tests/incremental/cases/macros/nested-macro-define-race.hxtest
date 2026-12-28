@@ -2,8 +2,8 @@
 # being a build macro nested in an expression macro (run by its getType). The
 # nested build fails to find the type, waits (without accessing what the
 # macros share) while the other expansion defines it, then defines it: it is
-# run again alone, and finds the type, instead of defining it a second time
-# (docs/macros.md, §2.6). The waits make the race likely with several domains.
+# run again alone, and finds the type, instead of defining it a second time.
+# The waits make the race likely with several domains.
 === initial
 @expect-output p p
 --- Main.hx

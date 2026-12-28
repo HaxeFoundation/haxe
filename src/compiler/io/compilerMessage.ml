@@ -20,13 +20,14 @@ open Type
     (errors, warnings, info messages).
 
     Sets [com.part_scope.has_error] when severity is [Error]. *)
-let add_message com msg p depth message_kind =
+let add_message com msg p depth message_kind = TypingLock.protect_leaf @@ fun () ->
 	let cm = make_message com.is_macro_context msg p depth message_kind in
-	match com.part_scope.message_capture with
+	match (Common.message_capture com) with
 	| Some buf ->
 		buf := cm :: !buf
 	| None ->
 		if message_kind_severity message_kind = MessageSeverity.Error then com.part_scope.has_error <- true;
+		DepRecord.record_message msg (Obj.magic (message_kind_severity message_kind)) p;
 		com.part_scope.messages <- cm :: com.part_scope.messages
 
 (** Add a compiler message that is bound to a specific module's cache.
@@ -39,11 +40,12 @@ let add_message com msg p depth message_kind =
     Use this instead of {!add_message} when the message originates from
     processing a specific module and should be preserved across
     compilations. *)
-let add_module_message com (m : module_def) msg p depth message_kind =
+let add_module_message com (m : module_def) msg p depth message_kind = TypingLock.protect_leaf @@ fun () ->
 	if message_kind_severity message_kind = MessageSeverity.Error then com.part_scope.has_error <- true;
 	let cm = make_message com.is_macro_context msg p depth message_kind in
 	if com.display.dms_full_typing then
 		DynArray.add m.m_extra.m_cache_bound_objects (Message cm);
+	DepRecord.record_message msg (Obj.magic (message_kind_severity message_kind)) p;
 	com.part_scope.messages <- cm :: com.part_scope.messages
 
 (** Add a pre-built diagnostic message bound to a specific module's cache.
@@ -63,10 +65,10 @@ let add_module_message com (m : module_def) msg p depth message_kind =
     Use this for diagnostics-specific messages (MissingFields,
     UnresolvedIdentifier) that originate from module typing and should
     survive across server compilations. *)
-let add_module_diagnostic com (m : module_def) cm =
+let add_module_diagnostic com (m : module_def) cm = TypingLock.protect_leaf @@ fun () ->
 	if com.display.dms_full_typing then
 		DynArray.add m.m_extra.m_cache_bound_objects (Message cm);
-	if cm_severity cm = MessageSeverity.Error && com.part_scope.message_capture = None then
+	if cm_severity cm = MessageSeverity.Error && (Common.message_capture com) = None then
 		com.part_scope.has_error <- true;
 	if is_diagnostics com then
 		com.part_scope.messages <- cm :: com.part_scope.messages
@@ -103,14 +105,14 @@ let default_error_handler com =
 		Error.recurse_error (fun depth err ->
 			add_message com (Error.error_msg err.err_message) err.err_pos depth MKError
 		) err;
-		if com.part_scope.message_capture = None then begin
+		if (Common.message_capture com) = None then begin
 			com.part_scope.has_error <- true;
 			if Common.fail_fast com then raise Abort
 		end
 	)
 
 let default_warning_handler com =
-	(fun ?(depth=0) w options msg p ->
+	(fun ?(depth=0) w options msg p -> TypingLock.protect @@ fun () ->
 		let mode = match Common.scoped_warning_mode com w p with
 			| Some mode -> mode
 			| None -> Warning.get_mode w (options @ com.warning_options)

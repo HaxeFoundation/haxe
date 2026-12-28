@@ -181,6 +181,7 @@ let process sctx request_scope request_args =
 	ServerMessage.arguments (Args.string_of_request_args request_args);
 	ServerCompilationContext.reset sctx;
 	Vfs.begin_compilation ();
+	Graft.reset ();
 	Std.finally (fun () ->
 		Unix.chdir curdir;
 		Vfs.end_compilation ()

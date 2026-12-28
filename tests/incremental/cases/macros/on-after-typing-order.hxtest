@@ -1,0 +1,55 @@
+# onAfterTyping gives the types sorted by module, whatever the order in which
+# they were typed or read from the cache.
+=== initial
+@args --macro Report.init()
+@expect-compiler-output types C,D,Main,a.A,b.B
+--- Main.hx
+class Main {
+	static function main() {
+		b.B.run();
+		D.run();
+		a.A.run();
+	}
+}
+--- b/B.hx
+package b;
+class B {
+	public static function run() C.run();
+}
+--- a/A.hx
+package a;
+class A {
+	public static function run() {}
+}
+--- C.hx
+class C {
+	public static function run() {}
+}
+--- D.hx
+class D {
+	public static function run() {}
+}
+--- Report.hx
+import haxe.macro.Context;
+class Report {
+	public static function init() {
+		Context.onAfterTyping(types -> {
+			var names = [];
+			for (t in types)
+				switch (t) {
+					case TClassDecl(_.toString() => name) if (~/^(Main|[A-D]|[a-b]\.[A-D])$/.match(name)): names.push(name);
+					case _:
+				}
+			if (names.length > 0)
+				Sys.println("types " + names.join(","));
+		});
+	}
+}
+
+=== a module typed again
+@args --macro Report.init()
+@expect-compiler-output types C,D,Main,a.A,b.B
+--- C.hx
+class C {
+	public static function run() trace("C");
+}

@@ -129,6 +129,12 @@ and eval = {
 	(* The debug channel used to synchronize with the debugger. *)
 	debug_channel : unit Event.channel;
 	eval_storage : value TlsStorage.t;
+	(* the storage of the main thread, for the evaluation state of a domain
+	   running macros, which uses it instead of its own: the macros run on the
+	   main thread of the macro context, whatever the domain (a value given on
+	   one, such as the event loop of [haxe.EventLoop.__init__], which the base
+	   of the static variables runs once, is the one of every expansion) *)
+	eval_main_storage : value TlsStorage.t option;
 }
 
 and debug_state =
@@ -236,6 +242,9 @@ class static_prototypes = object(self)
 
 	method get path =
 		IntMap.find path prototypes
+
+	method iter f =
+		IntMap.iter (fun _ proto -> f proto) prototypes
 end
 
 type exception_mode =
@@ -277,9 +286,14 @@ and context = {
 	detail_times : bool;
 	builtins : builtins;
 	debug : debug;
-	mutable had_error : bool;
-	mutable curapi : value MacroApi.compiler_api;
-	mutable type_cache : Type.module_type IntMap.t;
+	(* the API of the expansion running on each domain (macros can run on
+	   several domains, see [curapi_local]), the last one set for a domain that
+	   has none, and the generation of the values (see [clear_curapi]) *)
+	mutable curapi_default : value MacroApi.compiler_api;
+	mutable curapi_generation : int;
+	(* with the id of the module the type had when added: the compilation server can
+	   reuse the same object for a retyped module (grafting) *)
+	mutable type_cache : (Type.module_type * int) IntMap.t;
 	overrides : (Globals.path * string,bool) Hashtbl.t;
 	timer_ctx : Timer.timer_context;
 	mutable args : string list;
@@ -329,10 +343,54 @@ let s_debug_state = function
 	| DbgNext _ -> "DbgNext"
 	| DbgFinish _ -> "DbgFinish"
 
+(* The API set by each domain, with its generation. One key for all the
+   contexts, as a domain keeps the value of every key ever created: a key per
+   context would keep the API, and through it the typer, of every compilation
+   alive on the domains of the pool. A generation is unique across contexts. *)
+let curapi_local : (int * value MacroApi.compiler_api) option DomainLocal.t = DomainLocal.make (fun () -> None)
+let curapi_generations = Atomic.make 0
+let new_curapi_generation () = Atomic.fetch_and_add curapi_generations 1 + 1
+
+let curapi ctx =
+	match DomainLocal.get curapi_local with
+	| Some (g,api) when g = ctx.curapi_generation -> api
+	| _ -> ctx.curapi_default
+
+let set_curapi ctx api =
+	DomainLocal.set curapi_local (Some (ctx.curapi_generation,api));
+	ctx.curapi_default <- api
+
+(* Sets the API [api] until the returned function is called, which gives the
+   current domain the API it had before, or none: an API left on a domain would
+   keep its compilation alive. *)
+let push_curapi ctx api =
+	let saved = DomainLocal.get curapi_local and old = curapi ctx in
+	set_curapi ctx api;
+	(fun () ->
+		ctx.curapi_default <- old;
+		DomainLocal.set curapi_local saved
+	)
+
+(* The API of every domain becomes [api] (the values of the other domains are
+   left as they are, but not used any more). *)
+let clear_curapi ctx api =
+	ctx.curapi_generation <- new_curapi_generation ();
+	ctx.curapi_default <- api;
+	DomainLocal.set curapi_local None
+
 (* Misc *)
 
+(* Creates the evaluation state of the current thread (set by EvalMain): a
+   context created by a domain typing in parallel is also used by the others. *)
+let create_thread_eval : (context -> eval) ref = ref (fun _ -> raise Not_found)
+
 let get_eval ctx =
-	Thread_local_storage.get_exn ctx.eval
+	match Thread_local_storage.get_opt ctx.eval with
+	| Some eval -> eval
+	| None ->
+		let eval = !create_thread_eval ctx in
+		Thread_local_storage.set ctx.eval eval;
+		eval
 
 let current_thread_id ctx =
 	(get_eval ctx).thread.thread_id
@@ -375,7 +433,7 @@ let instance_fields i =
 
 let proto_fields proto =
 	IntMap.fold (fun name key acc ->
-		(name,proto.pfields.(key)) :: acc
+		(name,get_static proto key) :: acc
 	) proto.pnames []
 
 (* Exceptions *)
@@ -458,9 +516,11 @@ let push_environment ctx info =
 	else
 		Array.make info.num_captures vnull
 	in
-	let stack_depth = match eval.env with
-		| None -> 1;
-		| Some env -> env.env_stack_depth + 1
+	(* a macro the compiler calls counts its own depth : it can run while another macro runs (which typed a
+	   class whose build macro it is), and the depth of the other one is not its own *)
+	let stack_depth = match info.kind, eval.env with
+		| EKMacro _, _ | _, None -> 1
+		| _, Some env -> env.env_stack_depth + 1
 	in
 	let env = {
 		env_info = info;

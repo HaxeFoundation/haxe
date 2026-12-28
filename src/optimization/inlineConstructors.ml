@@ -304,12 +304,12 @@ let inline_constructors (scom : SafeCom.t) original_e =
 			| IOKCtor(ctor) ->
 				begin try
 					let f = PMap.find fname ctor.ioc_class.cl_fields in
-					begin match f.cf_params, f.cf_kind, f.cf_expr with
-					| [], Method MethInline, Some({eexpr = TFunction tf}) ->
-						if needs_inline scom (Some ctor.ioc_class) f then
-							Some (ctor.ioc_class, ctor.ioc_tparams, f, tf)
-						else
-							None
+					begin match f.cf_params, f.cf_kind with
+					| [], Method MethInline when needs_inline scom (Some ctor.ioc_class) f ->
+						begin match Optimizer.body_to_inline scom f with
+						| Some({eexpr = TFunction tf}) -> Some (ctor.ioc_class, ctor.ioc_tparams, f, tf)
+						| _ -> None
+						end
 					| _ -> None
 					end
 				with Not_found -> None
@@ -394,6 +394,7 @@ let inline_constructors (scom : SafeCom.t) original_e =
 					let argvs, pl = analyze_call_args pl in
 					let _, cname = c.cl_path in
 					let v = alloc_var VGenerated ("inl"^cname) e.etype e.epos in
+					let tf = match Optimizer.body_to_inline scom cf with Some {eexpr = TFunction tf} -> tf | _ -> tf in
 					let inlined_expr = Inline.type_inline_ctor (Inline.context_of_scom scom) c cf tf (mk (TLocal v) (TInst (c,tl)) e.epos) pl e.epos in
 					let inlined_expr = mark_ctors inlined_expr in
 					let has_untyped = (Meta.has Meta.HasUntyped cf.cf_meta) in

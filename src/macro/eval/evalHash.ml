@@ -17,6 +17,8 @@
 	Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
  *)
 
+(* The names of the hashes, shared by the domains running macros: [hash] only
+   takes the lock for a name the current domain has not registered yet. *)
 let reverse_map = Hashtbl.create 0
 let reverse_mutex = Mutex.create ()
 (* the hashes are already well spread: no polymorphic hash of them *)

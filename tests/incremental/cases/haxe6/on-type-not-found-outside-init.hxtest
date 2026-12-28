@@ -1,0 +1,16 @@
+# OnTypeNotFound can only be registered by initialization macros.
+=== initial
+@expect-error onTypeNotFound
+--- Main.hx
+class Main {
+	static function main() {
+		Macro.setup();
+	}
+}
+--- Macro.hx
+class Macro {
+	public static macro function setup() {
+		haxe.macro.Context.onTypeNotFound(_ -> null);
+		return macro null;
+	}
+}

@@ -15,6 +15,8 @@ type t = {
 	cs : CompilationCache.t;
 	(* A list of class paths per-signature *)
 	class_paths : (Digest.t,string list) Hashtbl.t;
+	(* The signatures compiled with several lists of class paths: the cached modules can come from any of them *)
+	several_class_paths : (Digest.t,unit) Hashtbl.t;
 	(* Increased for each compilation *)
 	mutable compilation_step : int;
 	(* A list of delays which are run after compilation *)
@@ -42,13 +44,18 @@ let create_version () =
 	}
 
 let create verbose is_server =
-	let pool = Parallel.ManagedPool.create (fun () -> Domainslib.Task.setup_pool ~num_domains:(Domain.recommended_domain_count() - 1) ()) in
+	let pool = Parallel.ManagedPool.create (fun () ->
+		let pool = Domainslib.Task.setup_pool ~num_domains:(Domain.recommended_domain_count() - 1) () in
+		Parallel.set_worker_minor_heap pool;
+		pool
+	) in
 	{
 		is_server;
 		version = create_version ();
 		verbose;
 		cs = new CompilationCache.cache;
 		class_paths = Hashtbl.create 0;
+		several_class_paths = Hashtbl.create 0;
 		changed_directories = Hashtbl.create 0;
 		package_directories = Hashtbl.create 0;
 		compilation_step = 0;

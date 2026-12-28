@@ -1,0 +1,57 @@
+# A macro called in an expression embeds a resource from an onAfterTyping
+# callback: the resource stays as long as the module calling the macro is reused.
+=== initial
+@expect-output v1 [res]
+--- Main.hx
+class Main {
+	static function main() {
+		trace(Leaf.version() + " [" + User.get() + "]");
+	}
+}
+--- User.hx
+class User {
+	public static function get():String {
+		return Macro.embed();
+	}
+}
+--- Leaf.hx
+class Leaf {
+	public static function version() return Other.build("v1");
+}
+--- Other.hx
+class Other {
+	public static macro function build(e) return e;
+}
+--- Macro.hx
+import haxe.macro.Context;
+
+class Macro {
+	public static macro function embed() {
+		Context.onAfterTyping(_ -> Context.addResource("res", haxe.io.Bytes.ofString("res")));
+		return macro haxe.Resource.getString("res");
+	}
+}
+
+=== another module changes
+@expect-output v2 [res]
+--- Leaf.hx
+class Leaf {
+	public static function version() return Other.build("v2");
+}
+
+=== an error in another module
+@expect-error Int
+--- Leaf.hx
+class Leaf {
+	public static function version() {
+		var x:Int = "x";
+		return Other.build("v2");
+	}
+}
+
+=== undone
+@expect-output v3 [res]
+--- Leaf.hx
+class Leaf {
+	public static function version() return Other.build("v3");
+}

@@ -669,8 +669,7 @@ class RunIncremental {
 
 	/**
 		The nodes whose fingerprint changed from [before] to [after] although none
-		of the nodes they read did (`--check-deps`, docs/incremental-compilation.md,
-		phase 5): a dependency that is not recorded.
+		of the nodes they read did (`--check-deps`): a dependency that is not recorded.
 	**/
 	public static function missingDependencies(before:Map<String, String>, deps:Map<String, Array<String>>, after:Map<String, String>):Array<String> {
 		var errors = [];

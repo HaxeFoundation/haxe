@@ -162,6 +162,94 @@ class System {
 			runCommand("haxelib", args);
 	}
 
+	/**
+		Applies `runci/patches/<library>.patch`, if it exists, to `library`
+		(installed with haxelib, or cloned in `dir`): third-party code annotated
+		for the Haxe 6 field typing rules until the library has them.
+	**/
+	static public function patchLibrary(library:String, ?dir:String):Void {
+		final patch = haxe.io.Path.join([cwd, "runci", "patches", library + ".patch"]);
+		if (!sys.FileSystem.exists(patch))
+			return;
+		if (dir == null)
+			dir = StringTools.trim(commandResult("haxelib", ["libpath", library]).stdout);
+		infoMsg('Patching $library in $dir with $patch');
+		applyPatch(sys.io.File.getContent(patch), dir);
+	}
+
+	/**
+		Applies a unified diff to the files of `dir`, without the `patch` tool,
+		whose behaviour with line endings differs between platforms: each hunk is
+		matched ignoring line endings, and the patched file keeps its own. A hunk
+		whose result is already in the file is skipped, so that a patch can be
+		applied again (local runs).
+	**/
+	static function applyPatch(patch:String, dir:String):Void {
+		final lines = patch.split("\r\n").join("\n").split("\n");
+		final target = ~/^\+\+\+ b\/(.+)$/;
+		final header = ~/^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@/;
+		var i = 0;
+		while (i < lines.length) {
+			if (!target.match(lines[i])) {
+				i++;
+				continue;
+			}
+			final file = haxe.io.Path.join([dir, target.matched(1)]);
+			final content = sys.io.File.getContent(file);
+			final eol = content.indexOf("\r\n") >= 0 ? "\r\n" : "\n";
+			final fileLines = content.split("\r\n").join("\n").split("\n");
+			i++;
+			while (i < lines.length && header.match(lines[i])) {
+				final start = Std.parseInt(header.matched(1)) - 1;
+				final before = [];
+				final after = [];
+				i++;
+				while (i < lines.length && lines[i] != "" && "+- \\".indexOf(lines[i].charAt(0)) >= 0) {
+					final line = lines[i].substr(1);
+					switch (lines[i].charAt(0)) {
+						case " ":
+							before.push(line);
+							after.push(line);
+						case "-":
+							before.push(line);
+						case "+":
+							after.push(line);
+						case _: // "\ No newline at end of file"
+					}
+					i++;
+				}
+				function find(block:Array<String>) {
+					function at(pos:Int) {
+						if (pos < 0 || pos + block.length > fileLines.length)
+							return false;
+						for (k in 0...block.length)
+							if (fileLines[pos + k] != block[k])
+								return false;
+						return true;
+					}
+					if (at(start))
+						return start;
+					for (d in 1...fileLines.length) {
+						if (at(start - d))
+							return start - d;
+						if (at(start + d))
+							return start + d;
+					}
+					return -1;
+				}
+				final pos = find(before);
+				if (pos >= 0) {
+					fileLines.splice(pos, before.length);
+					for (k in 0...after.length)
+						fileLines.insert(pos + k, after[k]);
+				} else if (find(after) < 0) {
+					throw 'Patch does not apply to $file (hunk at line ${start + 1})';
+				}
+			}
+			sys.io.File.saveContent(file, fileLines.join(eol));
+		}
+	}
+
 	static public function haxelibInstall(library:String):Void {
 		// It could only be installed already if we're on a local machine
 		if (!isCi() && isLibraryInstalled(library))

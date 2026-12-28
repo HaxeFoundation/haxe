@@ -378,7 +378,7 @@ let rewrite_super_field ctx egthis e =
 	let make_super_helper super_field_expr super_cl super_cf p =
 		let helper_name = Printf.sprintf "_hx_super_%s" super_cf.cf_name in
 		begin try
-			PMap.find helper_name curclass.cl_fields
+			TAccess.Members.find_field curclass helper_name
 		with Not_found ->
 			(* Helper has same Coro type as the super method, so expr_to_coro will
 				recognize it as a coroutine call and add the completion arg. *)

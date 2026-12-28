@@ -55,7 +55,14 @@ H = os.path.abspath(args.haxe)
 D = os.path.abspath(args.dir)
 random.seed(args.seed)
 
-dirty = subprocess.run(["git", "-C", D, "status", "--porcelain", "--untracked-files=no", "--", "."], capture_output=True, text=True, check=True).stdout
+# whatever the bytes and the line endings of the file are, they are kept
+def read_source(f):
+	with open(f, encoding="utf-8", errors="surrogateescape", newline="") as h: return h.read()
+
+def write_source(f, src):
+	with open(f, "w", encoding="utf-8", errors="surrogateescape", newline="") as h: h.write(src)
+
+dirty = subprocess.run(["git", "-C", D, "status", "--porcelain", "--untracked-files=no", "--", "."], capture_output=True, encoding="utf-8", errors="surrogateescape", check=True).stdout
 if dirty:
 	sys.exit("uncommitted changes in " + D + ", which the fuzzer would overwrite:\n" + dirty)
 server = subprocess.Popen([H, "--wait", args.port], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -75,7 +82,7 @@ files = [os.path.join(r, f) for d in args.src.split(",") for r, _, fs in os.walk
 
 def run(cmd, env=None):
 	t0 = time.time()
-	p = subprocess.run([H] + cmd, cwd=D, capture_output=True, text=True, env=env)
+	p = subprocess.run([H] + cmd, cwd=D, capture_output=True, encoding="utf-8", errors="surrogateescape", env=env)
 	return p.returncode, p.stdout + p.stderr, time.time() - t0
 
 def read_out():
@@ -86,13 +93,13 @@ def read_out():
 
 def retyped():
 	request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "server/retyped", "params": {}})
-	p = subprocess.run([H, "--connect", args.port, "--display", request], capture_output=True, text=True)
+	p = subprocess.run([H, "--connect", args.port, "--display", request], capture_output=True, encoding="utf-8", errors="surrogateescape")
 	try: return len(json.loads(p.stderr)["result"]["result"])
 	except Exception: return -1
 
 def live_mb():
 	request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "server/gcCompact", "params": {}})
-	p = subprocess.run([H, "--connect", args.port, "--display", request], capture_output=True, text=True)
+	p = subprocess.run([H, "--connect", args.port, "--display", request], capture_output=True, encoding="utf-8", errors="surrogateescape")
 	try: return json.loads(p.stderr)["result"]["result"]["live"] / 1e6
 	except Exception: return -1
 
@@ -110,7 +117,7 @@ ERRORS = ["syntax", "unknown-type", "field-init", "body", "unknown-ident", "macr
 def mutate():
 	global last
 	f = random.choice(files)
-	src = open(f).read()
+	src = read_source(f)
 	lines = src.split("\n")
 	if random.random() < args.errors:
 		kind = random.choice(ERRORS)
@@ -162,7 +169,7 @@ def mutate():
 		if not idx: return None
 		i = random.choice(idx)
 		lines[i] = re.sub(r"return (\d+)", lambda m: "return " + str(int(m.group(1)) + 1), lines[i], count=1)
-	open(f, "w").write("\n".join(lines))
+	write_source(f, "\n".join(lines))
 	last = (f, src)
 	return kind + " " + os.path.relpath(f, D) + ":" + str(i + 1)
 
@@ -189,8 +196,8 @@ def compare(label):
 		open(os.path.join(D, args.out), "wb").write(warm_file)
 	print("%-5s rc=%d %.2fs retyped=%-4d %s%-60s cold: %s" % ("SAME" if same else "DIFF", rc, t, nr, "live=%-5.0f " % mem if mem >= 0 else "", label, shuffle), flush=True)
 	if not same:
-		open(D + ".fuzz-warm.txt", "w").write(out)
-		open(D + ".fuzz-cold.txt", "w").write(cout)
+		write_source(D + ".fuzz-warm.txt", out)
+		write_source(D + ".fuzz-cold.txt", cout)
 		ext = os.path.splitext(args.out)[1]
 		if warm_file is not None: open(D + ".fuzz-warm" + ext, "wb").write(warm_file)
 		if cold_file is not None: open(D + ".fuzz-cold" + ext, "wb").write(cold_file)
@@ -214,7 +221,7 @@ try:
 		if rc != 0:
 			# back to a compiling state
 			time.sleep(1.05)
-			open(last[0], "w").write(last[1])
+			write_source(last[0], last[1])
 			same, rc = compare("undo")
 			if not same: fails += 1
 			if not same and args.stop: break

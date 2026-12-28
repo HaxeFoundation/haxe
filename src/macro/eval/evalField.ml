@@ -26,7 +26,7 @@ let no_field =
 	vnull
 
 let proto_field_direct proto name =
-	proto.pfields.(get_proto_field_index_raise proto name)
+	get_static proto (get_proto_field_index_raise proto name)
 
 let rec proto_field_raise proto name =
 	try proto_field_direct proto name
@@ -37,9 +37,18 @@ let rec proto_field_raise proto name =
 let instance_field vi name =
 	vi.ifields.(get_instance_field_index_raise vi.iproto name)
 
+(* Reads field [i] of object [o], forcing it (once) if its value is lazy. *)
+let object_field_at o i = match o.ofields.(i) with
+	| VLazy f ->
+		let v = AtomicLazy.force f in
+		o.ofields.(i) <- v;
+		v
+	| v ->
+		v
+
 let object_field_raise o name = match o.oproto with
 	| OProto proto ->
-		o.ofields.(get_instance_field_index_raise proto name)
+		object_field_at o (get_instance_field_index_raise proto name)
 	| ODictionary l ->
 		IntMap.find name l
 
@@ -50,7 +59,11 @@ let field_raise v f =
 	match vresolve v with
 	| VObject o -> object_field_raise o f
 	| VInstance {ikind = IBytes s} when f = key_length -> vint (Bytes.length s)
-	| VPrototype proto -> proto_field_raise proto f
+	| VPrototype proto ->
+		begin match proto_field_raise proto f with
+		| VFunction _ | VFieldClosure _ as v -> v
+		| _ -> if is_shared_static_name proto f then shared_static_name_read proto f; proto_field_raise proto f
+		end
 	| VArray va ->
 		if f = key_length then vint (va.alength)
 		else proto_field_direct (get_ctx()).array_prototype f

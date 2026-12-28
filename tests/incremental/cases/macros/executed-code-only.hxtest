@@ -1,6 +1,7 @@
 # An expression macro depends on the code it executed: a function of the
 # macro context it did not call can change without running it again, one it
-# called cannot.
+# called cannot. The class of the macro is typed again in both cases, as an
+# error in the function must be reported.
 === initial
 @expect-output used 1
 --- Main.hx
@@ -23,7 +24,7 @@ class Helper {
 
 === a function the macro did not call changes
 @expect-output used 1
-@expect-retyped
+@expect-retyped Helper Macro
 --- Helper.hx
 class Helper {
 	public static function used() return 1;
@@ -32,7 +33,7 @@ class Helper {
 
 === a static is added to the class the macro calls
 @expect-output used 1
-@expect-retyped
+@expect-retyped Helper Macro
 --- Helper.hx
 class Helper {
 	public static function added() return 3;
