@@ -667,14 +667,22 @@ let get_struct_init_anon_fields c tl =
 							name,opt,t,p,extract_param_info name
 						) args
 					| _ ->
+						let positions = match Meta.get Meta.HaxeArguments cf.cf_meta with
+							| _,[EFunction(_,f),_],_ ->
+								List.fold_left (fun acc ((name,p),_,_,_,_) ->
+									if p = null_pos then acc else PMap.add name p acc
+								) PMap.empty f.f_args
+							| _ | exception Not_found -> PMap.empty
+						in
+						let arg_pos name cf = try PMap.find name positions with Not_found -> cf.cf_name_pos in
 						List.map
 							(fun (name,opt,t) ->
 								let t = apply_params c.cl_params tl t in
 								try
 									let cf = PMap.find name c.cl_fields in
-									name,opt,t,cf.cf_name_pos,gen_doc_text_opt cf.cf_doc
+									name,opt,t,arg_pos name cf,gen_doc_text_opt cf.cf_doc
 								with Not_found ->
-									name,opt,t,cf.cf_name_pos,extract_param_info name
+									name,opt,t,arg_pos name cf,extract_param_info name
 							) args
 				)
 			| _ -> None
