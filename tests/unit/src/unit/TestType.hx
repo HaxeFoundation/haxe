@@ -806,4 +806,4 @@ class TestType extends Test {
 	}
 }
 
-typedef TypedefToStringMap<T> = Map<String,T>
+typedef TypedefToStringMap<T> = Map<String,T>;

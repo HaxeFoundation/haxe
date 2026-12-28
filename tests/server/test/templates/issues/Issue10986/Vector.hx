@@ -1,6 +1,6 @@
 package haxe.ds;
 
-private typedef VectorData<T> = java.NativeArray<T>
+private typedef VectorData<T> = java.NativeArray<T>;
 
 abstract Vector<T>(VectorData<T>) {
 	public var length(get, never):Int;

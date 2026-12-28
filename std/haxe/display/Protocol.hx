@@ -52,7 +52,7 @@ typedef ResetStateParams = {}
 
 typedef ResetStateResult = Response<{
 	final success:Bool;
-}>
+}>;
 
 /* Initialize */
 typedef InitializeParams = {

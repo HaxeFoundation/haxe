@@ -467,7 +467,7 @@ typedef DiagnosticsParams = {
 typedef DiagnosticsResult = Response<ReadOnlyArray<{
 	var file:FsPath;
 	var diagnostics:ReadOnlyArray<Diagnostic<Any>>;
-}>>
+}>>;
 
 enum abstract CompletionModeKind<T>(Int) {
 	var Field:CompletionModeKind<FieldCompletionSubject<Dynamic>>;

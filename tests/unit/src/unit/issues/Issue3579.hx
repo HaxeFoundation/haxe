@@ -32,5 +32,5 @@ private class SomeClass
 }
 
 #if (!jvm)
-private typedef Single = Float
+private typedef Single = Float;
 #end
