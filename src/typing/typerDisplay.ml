@@ -235,7 +235,7 @@ let rec handle_signature_display ctx e_ast with_type =
 		let overloads = List.map (fun (t,doc,values) -> (convert_function_signature ctx values t,doc)) overloads in
 		DisplayException.send_signatures_raise ctx.com overloads 0 (* ? *) display_arg SKCall
 	in
-	let process_overloads stat co (map,cf,t) =
+	let process_overloads stat co type_args (map,cf,t) =
 		let is_wacky_overload = not (has_class_field_flag cf CfOverload) in
 		let can_access cf = match co with
 			| Some c -> can_access ctx c cf stat
@@ -249,6 +249,14 @@ let rec handle_signature_display ctx e_ast with_type =
 			(t,cf) :: List.rev_map (fun cf' -> map cf'.cf_type,cf') cf.cf_overloads
 		in
 		let l = List.filter (fun (_,cf) -> can_access cf) l in
+		let l = match type_args with
+			| Some tl ->
+				List.map (fun (t,cf') ->
+					if List.length tl = List.length cf'.cf_params then apply_params cf'.cf_params tl (map cf'.cf_type),cf' else t,cf'
+				) l
+			| None ->
+				l
+		in
 		let l = List.map (fun (t,cf') ->
 			(* Ghetto overloads have their documentation on the main field. *)
 			let doc = if is_wacky_overload then cf.cf_doc else cf'.cf_doc in
@@ -270,7 +278,7 @@ let rec handle_signature_display ctx e_ast with_type =
 			let fa = get_constructor_access c tl p in
 			let map = FieldAccess.get_map_function fa in
 			let cf = fa.fa_field in
-			process_overloads false (Some c) (map,cf,cf.cf_type)
+			process_overloads false (Some c) None (map,cf,cf.cf_type)
 		| _ ->
 			[]
 	in
@@ -278,19 +286,36 @@ let rec handle_signature_display ctx e_ast with_type =
 		| ECall(e1,el) ->
 			let def () =
 				try
-					acc_get ctx (!type_call_target_ref ctx e1 el with_type None)
+					let acc = !type_call_target_ref ctx e1 el with_type None in
+					let type_args = Option.map (List.map fst) (match acc with
+						| AKField fa -> fa.fa_type_args
+						| AKUsingField sea -> sea.se_access.fa_type_args
+						| _ -> None
+					) in
+					let e = acc_get ctx acc in
+					let e = match acc,type_args with
+						| AKUsingField sea,Some tl when List.length tl = List.length sea.se_access.fa_field.cf_params ->
+							let cf = sea.se_access.fa_field in
+							begin match follow (apply_params cf.cf_params tl (FieldAccess.get_field_expr sea.se_access FCall).etype) with
+								| TFun(_ :: args,ret) -> {e with etype = TFun(args,ret)}
+								| _ -> e
+							end
+						| _ ->
+							e
+					in
+					e,type_args
 				with
 				| Error { err_message = Unknown_ident "trace" } ->
 					let e = expr_of_type_path (["haxe";"Log"],"trace") p in
-					type_expr ctx e WithType.value
+					type_expr ctx e WithType.value,None
 				| Error { err_message = Unknown_ident "$type"; err_pos = p } ->
-					display_dollar_type ctx p (fun t -> t,(CompletionType.from_type (get_import_status ctx) t))
+					display_dollar_type ctx p (fun t -> t,(CompletionType.from_type (get_import_status ctx) t)),None
 			in
-			let e1 = match e1 with
+			let e1,type_args = match e1 with
 				| (EField (e,"bind",_),p) ->
 					let e = type_expr ctx e WithType.value in
 					(match follow e.etype with
-						| TFun signature -> e
+						| TFun signature -> e,None
 						| _ -> def ())
 				| _ ->	def()
 			in
@@ -299,12 +324,12 @@ let rec handle_signature_display ctx e_ast with_type =
 					begin match fa with
 						| FStatic(c,cf) ->
 							let t,cf = DisplayToplevel.maybe_resolve_macro_field ctx e1.etype c cf in
-							process_overloads true (Some c) ((fun t -> t),cf,t)
+							process_overloads true (Some c) type_args ((fun t -> t),cf,t)
 						| FInstance(c,tl,cf) | FClosure(Some(c,tl),cf) ->
 							let t,cf = DisplayToplevel.maybe_resolve_macro_field ctx e1.etype c cf in
-							process_overloads false (Some c) (TClass.get_map_function c tl,cf,t)
+							process_overloads false (Some c) type_args (TClass.get_map_function c tl,cf,t)
 						| FAnon cf | FClosure(None,cf) ->
-							process_overloads false None ((fun t -> t),cf,e1.etype)
+							process_overloads false None type_args ((fun t -> t),cf,e1.etype)
 						| _ ->
 							[e1.etype,None,PMap.empty]
 					end;
