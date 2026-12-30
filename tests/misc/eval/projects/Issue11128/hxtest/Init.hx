@@ -27,6 +27,7 @@ class Init {
 		},
 		supportsRestArgs: true,
 		overloadFunctions: true,
+		canSkipNonNullableArgument: true,
 		capturePolicy: None,
 		staticTypeSystem: true,
 		supportsUnicode: true,
