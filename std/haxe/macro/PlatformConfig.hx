@@ -42,6 +42,12 @@ typedef PlatformConfig = {
 	final overloadFunctions:Bool;
 
 	/**
+		Can optional arguments of a non-nullable basic type be skipped, by passing
+		`null` in their place. Defaults to `true` if omitted.
+	**/
+	@:optional final canSkipNonNullableArgument:Bool;
+
+	/**
 		Type paths that are reserved on the platform
 	**/
 	final reservedTypePaths:Array<TypePath>;
