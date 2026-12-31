@@ -137,6 +137,7 @@ let remove a equals x =
 	else begin
 		Array.blit a.avalues (i + 1) a.avalues i (a.alength - i - 1);
 		a.alength <- a.alength - 1;
+		unsafe_set a a.alength vnull;
 		true
 	end
 
@@ -165,6 +166,7 @@ let shift a =
 		let v = get a 0 in
 		a.alength <- a.alength - 1;
 		Array.blit a.avalues 1 a.avalues 0 a.alength;
+		unsafe_set a a.alength vnull;
 		v
 	end
 
@@ -182,6 +184,7 @@ let splice a pos len end' =
 	let values' = Array.init len (fun i -> Array.get a.avalues (pos + i)) in
 	Array.blit a.avalues (pos + len) a.avalues pos (a.alength - end');
 	a.alength <- a.alength - len;
+	Array.fill a.avalues a.alength len vnull;
 	create values'
 
 let unshift a v =
