@@ -1,7 +1,9 @@
 open Globals
 open EvalContext
 open EvalDebugMisc
+open EvalEncode
 open EvalExceptions
+open EvalHash
 open EvalValue
 
 module Deque = struct
@@ -107,13 +109,26 @@ let run ctx f thread =
 		close();
 		raise exc
 
+(* Every thread has a single instance, so that it can be compared and used as a map key. *)
+let get_instance thread =
+	match thread.tinstance with
+	| VNull ->
+		let v = encode_instance key_eval_vm_Thread ~kind:(IThread thread) in
+		thread.tinstance <- v;
+		v
+	| v ->
+		v
+
 let spawn ctx f =
 	let thread = {
 		tthread = Obj.magic ();
+		tinstance = vnull;
 		tstorage = IntMap.empty;
 		tevents = vnull;
 		tdeque = Deque.create();
 	} in
+	(* Create the instance before the thread starts so that both sides see the same one. *)
+	ignore(get_instance thread);
 	thread.tthread <- Thread.create (run ctx f) thread;
 	thread
 
@@ -129,6 +144,7 @@ let run ctx f =
 	else begin
 		let thread = {
 			tthread = Thread.self();
+			tinstance = vnull;
 			tstorage = IntMap.empty;
 			tevents = vnull;
 			tdeque = Deque.create();
