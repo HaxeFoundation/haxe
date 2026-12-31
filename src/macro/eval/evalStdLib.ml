@@ -2744,7 +2744,7 @@ module StdThread = struct
 
 	let self = vfun0 (fun () ->
 		let eval = get_eval (get_ctx()) in
-		encode_instance key_eval_vm_Thread ~kind:(IThread eval.thread)
+		EvalThread.get_instance eval.thread
 	)
 
 	let readMessage = vfun1 (fun blocking ->
@@ -3315,7 +3315,7 @@ let init_constructors builtins =
 				let ctx = get_ctx() in
 				if ctx.is_macro then exc_string "Creating threads in macros is not supported";
 				let thread = EvalThread.spawn ctx (fun () -> call_value f []) in
-				encode_instance key_eval_vm_Thread ~kind:(IThread thread)
+				EvalThread.get_instance thread
 			| _ -> die "" __LOC__
 		);
 	add key_sys_net_Mutex

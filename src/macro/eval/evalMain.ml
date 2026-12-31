@@ -95,6 +95,7 @@ let create com api is_macro =
 	let detail_times = Common.defined com Define.EvalTimes in
 	let thread = {
 		tthread = Thread.self();
+		tinstance = vnull;
 		tstorage = IntMap.empty;
 		tevents = vnull;
 		tdeque = EvalThread.Deque.create();

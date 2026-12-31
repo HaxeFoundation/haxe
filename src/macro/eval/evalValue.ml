@@ -244,6 +244,7 @@ and venum_value = {
 
 and vthread = {
 	mutable tthread : Thread.t;
+	mutable tinstance : value; (* the eval.vm.NativeThread instance, vnull if not created yet *)
 	tdeque : vdeque;
 	mutable tevents : value;
 	mutable tstorage : value IntMap.t;
