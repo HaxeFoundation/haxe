@@ -343,6 +343,42 @@ object(self)
 		if _in_local_fun then l.i_captured <- true;
 		l
 
+	(*
+		Moves the parts of the assignable expression [e] that must not be evaluated repeatedly to
+		temp vars. Returns these vars in evaluation order and the expression that refers to them.
+	*)
+	method private split_assignable e =
+		let vars = DynArray.create () in
+		let as_var name e =
+			let v = alloc_var VGenerated name e.etype e.epos in
+			DynArray.add vars (v,Some e);
+			mk (TLocal v) v.v_type v.v_pos
+		in
+		let value name e = match e.eexpr with
+			| TConst _ | TTypeExpr _ -> e
+			| TLocal _ when not (self#might_be_affected e) -> e
+			| _ -> as_var name e
+		in
+		let rec loop e = match e.eexpr with
+			| TConst _ | TTypeExpr _ | TLocal _ ->
+				e
+			| TArray(e1,e2) ->
+				let e1 = match e1.eexpr with
+					| TLocal _ -> value "base" e1
+					| _ when has_side_effect e2 -> value "base" e1
+					| _ -> loop e1
+				in
+				let e2 = value "index" e2 in
+				{e with eexpr = TArray(e1,e2)}
+			(* Don't store e1 itself, it could be a value type and we would then assign to a copy. *)
+			| TField _ | TEnumParameter _ | TCast(_,None) | TParenthesis _ | TMeta _ ->
+				Type.map_expr loop e
+			| _ ->
+				as_var "fh" e
+		in
+		let e = loop e in
+		DynArray.to_list vars,e
+
 	method private get_substitutions p =
 		(*
 			if variables are not written and used with a const value, let's substitute
@@ -396,7 +432,12 @@ object(self)
 			in
 			if i.i_abstract_this && i.i_write then begin
 				check_write e;
-				accept VIInline
+				if has_side_effect e || self#might_be_affected e then begin
+					let vars,e = self#split_assignable e in
+					subst := PMap.add i.i_subst.v_id (VIInline,e) !subst;
+					vars @ acc
+				end else
+					accept VIInline
 			end else if i.i_force_temp || (i.i_captured && not (is_constant e)) then
 				reject()
 			else begin
