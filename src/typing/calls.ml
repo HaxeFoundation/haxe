@@ -65,9 +65,31 @@ let make_call ctx e params t ?(force_inline=false) p =
 						raise_typing_error ("Abstract 'this' value can only be modified inside an inline function. '" ^ f.cf_name ^ "' modifies 'this'") p;
 			| _ -> ()
 		);
+		(* -D late-inline: the call is left for LateInline, except in a var initializer, which is checked
+		   as it is typed (an inline var must fold to a constant, a member var must not use `this`), and
+		   for a local inline function, whose stand-in class (Typer.type_ident) must not stay in the AST *)
+		let late = LateInline.enabled ctx.com.defines ctx.com.is_macro_context in
+		let in_var_init = match ctx.f.curfield.cf_kind with Var _ -> true | Method _ -> false in
+		let local_inline_function = match cl with
+			| Some ({cl_path = (["local"],_)} as c) -> has_class_flag c CExtern
+			| _ -> false
+		in
+		if late && not in_var_init && not local_inline_function then begin
+			let params = match (match f.cf_expr_unoptimized with None -> f.cf_expr | eo -> eo) with
+				| Some {eexpr = TFunction fd} ->
+					(* rest arguments need the typer, so they are packed here *)
+					let _,map_type = match config with Some config -> config | None -> Inline.inline_default_config f ethis.etype in
+					Inline.inline_rest_params ctx fd params map_type p
+				| _ ->
+					params
+			in
+			let call = mk (TCall(e,params)) t p in
+			if force_inline && not (needs_inline ctx cl f) then LateInline.mark_forced call else call
+		end else
 		let params = List.map (Optimizer.reduce_expression (SafeCom.of_typer ctx)) params in
 		let force_inline = is_forced_inline cl f in
 		let inline fd =
+			let fd = if late then LateInline.expand (SafeCom.of_typer ctx) f fd else fd in
 			Inline.type_inline (Inline.context_of_typer ctx) f fd ethis params t config p force_inline
 		in
 		begin match f.cf_expr_unoptimized with
