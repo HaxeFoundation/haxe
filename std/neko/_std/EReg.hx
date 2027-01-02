@@ -78,43 +78,30 @@
 
 	public function split(s:String):Array<String> {
 		var pos = 0;
-		var len = s.length;
+		var next = 0;
 		var a = new Array();
-		var first = true;
 		do {
-			if (!regexp_match(r, untyped s.__s, pos, len))
+			if (next > s.length || !regexp_match(r, untyped s.__s, next, s.length - next))
 				break;
 			var p = regexp_matched_pos(r, 0);
-			if (p.len == 0 && !first) {
-				if (p.pos == s.length)
-					break;
-				p.pos += 1;
-			}
 			a.push(s.substr(pos, p.pos - pos));
-			var tot = p.pos + p.len - pos;
-			pos += tot;
-			len -= tot;
-			first = false;
+			pos = p.pos + p.len;
+			// after an empty match, search from the next character so it is not found again
+			next = p.len == 0 ? pos + 1 : pos;
 		} while (global);
-		a.push(s.substr(pos, len));
+		a.push(s.substr(pos));
 		return a;
 	}
 
 	public function replace(s:String, by:String):String {
 		var b = new StringBuf();
 		var pos = 0;
-		var len = s.length;
+		var next = 0;
 		var a = by.split("$");
-		var first = true;
 		do {
-			if (!regexp_match(r, untyped s.__s, pos, len))
+			if (next > s.length || !regexp_match(r, untyped s.__s, next, s.length - next))
 				break;
 			var p = regexp_matched_pos(r, 0);
-			if (p.len == 0 && !first) {
-				if (p.pos == s.length)
-					break;
-				p.pos += 1;
-			}
 			b.addSub(s, pos, p.pos - pos);
 			if (a.length > 0)
 				b.add(a[0]);
@@ -143,12 +130,10 @@
 					b.add("$" + k);
 				i++;
 			}
-			var tot = p.pos + p.len - pos;
-			pos += tot;
-			len -= tot;
-			first = false;
+			pos = p.pos + p.len;
+			next = p.len == 0 ? pos + 1 : pos;
 		} while (global);
-		b.addSub(s, pos, len);
+		b.addSub(s, pos, s.length - pos);
 		return b.toString();
 	}
 

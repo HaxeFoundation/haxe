@@ -963,8 +963,8 @@ module StdEReg = struct
 					let (first,last) = Pcre2.get_substring_ofs substrings 0 in
 					add !copy_offset first;
 					copy_offset := last;
-					let next_start = if pos = last then last + 1 else last in
-					if next_start >= slength then begin
+					let next_start = if first = last then last + 1 else last in
+					if next_start > slength then begin
 						DynArray.add acc (create_unknown "");
 						None
 					end else
