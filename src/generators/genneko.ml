@@ -188,7 +188,9 @@ and gen_unop ctx p op flag e =
 	| Increment -> (EBinop ((if flag = Prefix then "+=" else "++="), gen_expr ctx e , int p 1),p)
 	| Decrement -> (EBinop ((if flag = Prefix then "-=" else "--="), gen_expr ctx e , int p 1),p)
 	| Not -> call p (builtin p "not") [gen_expr ctx e]
-	| Neg -> (EBinop ("-",int p 0, gen_expr ctx e),p)
+	| Neg when ExtType.is_int (follow e.etype) -> (EBinop ("-",int p 0, gen_expr ctx e),p)
+	(* x * -1 flips the sign of zero: -(+0.) = -0. *)
+	| Neg -> (EBinop ("*",gen_expr ctx e, int p (-1)),p)
 	| NegBits -> (EBinop ("-",int p (-1), gen_expr ctx e),p)
 	| Spread -> die ~p:e.epos "Unhandled spread operator" __LOC__
 

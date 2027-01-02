@@ -92,7 +92,7 @@ private extern class ParseIntPatternResult {
 
 		var eMatch = NativeStringTools.match(x, "^[eE][+%-]?%d+");
 		if (eMatch == null)
-			eMatch = "";
+			eMatch = "e0"; // force float to keep -0 (Lua 5.3+)
 		var result = lua.Lua.tonumber(digitMatch + decimalMatch + eMatch);
 		return result != null ? result : Math.NaN;
 	}
