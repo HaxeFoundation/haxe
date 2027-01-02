@@ -73,6 +73,16 @@ class TestUnicodeString extends unit.Test {
 		eq(s.lastIndexOf("я", 3), 3);
 		eq(s.lastIndexOf("я", 4), 3);
 		eq(s.lastIndexOf("я", 40), 3);
+
+		eq(s.lastIndexOf(""), 5);
+		eq(s.lastIndexOf("", -1), 0);
+		eq(s.lastIndexOf("", 0), 0);
+		eq(s.lastIndexOf("", 1), 1);
+		eq(s.lastIndexOf("", 3), 3);
+		eq(s.lastIndexOf("", 5), 5);
+		eq(s.lastIndexOf("", 6), 5);
+		eq(("" : UnicodeString).lastIndexOf(""), 0);
+		eq(("" : UnicodeString).lastIndexOf("", 1), 0);
 		// substr
 		var s:UnicodeString = "𠜎zяяw";
 		eq(s.substr(0), "𠜎zяяw");
