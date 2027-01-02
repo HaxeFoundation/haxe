@@ -2299,8 +2299,14 @@ module StdSocket = struct
 
 	let accept = vifun0 (fun vthis ->
 		let this = this vthis in
-		let socket,_ = catch_unix_error Unix.accept this in
-		encode_instance key_eval_vm_NativeSocket ~kind:(ISocket socket)
+		try
+			let socket,_ = Unix.accept this in
+			encode_instance key_eval_vm_NativeSocket ~kind:(ISocket socket)
+		with Unix.Unix_error (err, cmd, args) -> begin
+			match err with
+				| EAGAIN | EWOULDBLOCK -> vnull
+				| _ -> exc_string (Printf.sprintf "%s(%s, %s)" (Unix.error_message err) cmd args)
+		end
 	)
 
 	let bind = vifun2 (fun vthis host port ->
@@ -2322,7 +2328,12 @@ module StdSocket = struct
 		let this = this vthis in
 		let host = decode_i32 host in
 		let port = decode_int port in
-		catch_unix_error (Unix.connect this) (ADDR_INET (StdHost.int32_addr host,port));
+		(try
+			Unix.connect this (ADDR_INET (StdHost.int32_addr host,port)) 
+		with Unix.Unix_error (err, cmd, args) -> 
+			match err with
+				| EINPROGRESS | EAGAIN | EWOULDBLOCK -> ()
+				| _ -> exc_string (Printf.sprintf "%s(%s, %s)" (Unix.error_message err) cmd args));
 		vnull
 	)
 
@@ -2358,13 +2369,29 @@ module StdSocket = struct
 		let buf = decode_bytes buf in
 		let pos = decode_int pos in
 		let len = decode_int len in
-		vint (catch_unix_error (Unix.recv this buf pos len) [])
+		let ret = try
+			Unix.recv this buf pos len []
+		with Unix.Unix_error (err, cmd, args) -> begin
+			match err with
+				| EAGAIN | EWOULDBLOCK -> -1
+				| _ -> exc_string (Printf.sprintf "%s(%s, %s)" (Unix.error_message err) cmd args)
+		end in
+		vint ret
 	)
 
 	let receiveChar = vifun0 (fun vthis ->
 		let buf = Bytes.make 1 '\000' in
-		ignore(catch_unix_error Unix.recv (this vthis) buf 0 1 []);
-		vint (int_of_char (Bytes.unsafe_get buf 0))
+		let ret = try
+			if (Unix.recv (this vthis) buf 0 1 []) = 1 then
+				int_of_char (Bytes.unsafe_get buf 0)
+			else
+				-2 (* EOF *)
+		with Unix.Unix_error (err, cmd, args) -> begin
+			match err with
+				| EAGAIN | EWOULDBLOCK -> -1
+				| _ -> exc_string (Printf.sprintf "%s(%s, %s)" (Unix.error_message err) cmd args)
+		end in
+		vint ret
 	)
 
 	let select = vfun4 (fun read write others timeout ->
@@ -2383,7 +2410,7 @@ module StdSocket = struct
 		let write = List.map pair (decode_optional_array write) in
 		let others = List.map pair (decode_optional_array others) in
 		let timeout = match timeout with VNull -> 0. | VInt i -> float_of_int i | VFloat f -> f | _ -> unexpected_value timeout "number" in
-		let read',write',others' = catch_unix_error Unix.select (List.map fst read) (List.map fst write) (List.map fst others) timeout in
+		let read',write',others' = catch_unix_error (Unix.select (List.map fst read) (List.map fst write) (List.map fst others)) timeout in
 		let read = List.map (fun sock -> List.assq sock read) read' in
 		let write = List.map (fun sock -> List.assq sock write) write' in
 		let others = List.map (fun sock -> List.assq sock others) others' in
@@ -2399,34 +2426,53 @@ module StdSocket = struct
 		let buf = decode_bytes buf in
 		let pos = decode_int pos in
 		let len = decode_int len in
-		vint (catch_unix_error (Unix.send this buf pos len) [])
+		let ret = try
+			Unix.send this buf pos len []
+		with Unix.Unix_error (err, cmd, args) -> begin
+			match err with
+				| EAGAIN | EWOULDBLOCK -> -1
+				| _ -> exc_string (Printf.sprintf "%s(%s, %s)" (Unix.error_message err) cmd args)
+		end in
+		vint ret
 	)
 
 	let sendChar = vifun1 (fun vthis char ->
 		let this = this vthis in
 		let char = decode_int char in
-		ignore(catch_unix_error (Unix.send this (Bytes.make 1 (char_of_int char)) 0 1) []);
-		VNull
+		let ret = try
+			Unix.send this (Bytes.make 1 (char_of_int char)) 0 1 []
+		with Unix.Unix_error (err, cmd, args) -> begin
+			match err with
+				| EAGAIN | EWOULDBLOCK -> -1
+				| _ -> exc_string (Printf.sprintf "%s(%s, %s)" (Unix.error_message err) cmd args)
+		end in
+		vint ret
+	)
+
+	let setBlocking = vifun1 (fun vthis b ->
+		let this = this vthis in
+		let b = decode_bool b in
+		catch_unix_error (fun b -> if b then Unix.clear_nonblock this else Unix.set_nonblock this) b;
+		vnull
 	)
 
 	let setFastSend = vifun1 (fun vthis b ->
 		let this = this vthis in
 		let b = decode_bool b in
-		catch_unix_error Unix.setsockopt this TCP_NODELAY b;
+		catch_unix_error (Unix.setsockopt this TCP_NODELAY) b;
 		vnull
 	)
 
 	let setBroadcast = vifun1 (fun vthis b ->
 		let this = this vthis in
 		let b = decode_bool b in
-		catch_unix_error Unix.setsockopt this SO_BROADCAST b;
+		catch_unix_error (Unix.setsockopt this SO_BROADCAST) b;
 		vnull
 	)
 
 	let setTimeout = vifun1 (fun vthis timeout ->
 		let this = this vthis in
 		let timeout = match timeout with VNull -> 0. | VInt i -> float_of_int i | VFloat f -> f | _ -> unexpected_value timeout "number" in
-		let timeout = timeout *. 1000. in
 		catch_unix_error (fun () ->
 			Unix.setsockopt_float this SO_RCVTIMEO timeout;
 			Unix.setsockopt_float this SO_SNDTIMEO timeout;
@@ -3993,6 +4039,7 @@ let init_standard_library builtins =
 		"receiveChar",StdSocket.receiveChar;
 		"send",StdSocket.send;
 		"sendChar",StdSocket.sendChar;
+		"setBlocking",StdSocket.setBlocking;
 		"setFastSend",StdSocket.setFastSend;
 		"setBroadcast", StdSocket.setBroadcast;
 		"setTimeout",StdSocket.setTimeout;

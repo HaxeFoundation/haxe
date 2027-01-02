@@ -33,27 +33,26 @@ private class SocketOutput extends haxe.io.Output {
 	}
 
 	public override function writeByte(c:Int) {
-		try {
+		var r = try {
 			socket.sendChar(c);
 		} catch (e:Dynamic) {
-			if (e == "Blocking")
-				throw Blocked;
-			else if (e == "EOF")
-				throw new haxe.io.Eof();
-			else
-				throw Custom(e);
-		}
+			throw Custom(e);
+		};
+		if (r == -1)
+			throw haxe.io.Error.Blocked
+		else if (r == 0)
+			throw new haxe.io.Eof();
 	}
 
 	public override function writeBytes(buf:haxe.io.Bytes, pos:Int, len:Int) {
-		return try {
+		var r = try {
 			socket.send(buf, pos, len);
 		} catch (e:Dynamic) {
-			if (e == "Blocking")
-				throw Blocked;
-			else
-				throw Custom(e);
-		}
+			throw Custom(e);
+		};
+		if (r == -1)
+			throw haxe.io.Error.Blocked;
+		return r;
 	}
 
 	public override function close() {
@@ -70,14 +69,16 @@ private class SocketInput extends haxe.io.Input {
 	}
 
 	public override function readByte() {
-		return try {
+		var r = try {
 			socket.receiveChar();
 		} catch (e:Dynamic) {
-			if (e == "Blocking")
-				throw Blocked;
-			else
-				throw new haxe.io.Eof();
-		}
+			throw Custom(e);
+		};
+		if (r == -1)
+			throw haxe.io.Error.Blocked
+		else if (r == -2)
+			throw new haxe.io.Eof();
+		return r;
 	}
 
 	public override function readBytes(buf:haxe.io.Bytes, pos:Int, len:Int) {
@@ -85,12 +86,11 @@ private class SocketInput extends haxe.io.Input {
 		try {
 			r = socket.receive(buf, pos, len);
 		} catch (e:Dynamic) {
-			if (e == "Blocking")
-				throw Blocked;
-			else
-				throw Custom(e);
+			throw Custom(e);
 		}
-		if (r == 0)
+		if (r == -1)
+			throw haxe.io.Error.Blocked
+		else if (r == 0)
 			throw new haxe.io.Eof();
 		return r;
 	}
@@ -149,6 +149,9 @@ class Socket {
 
 	public function accept():Socket {
 		var nativeSocket = socket.accept();
+		if (nativeSocket == null) {
+			throw haxe.io.Error.Blocked;
+		}
 		var socket:Socket = Type.createEmptyInstance(Socket);
 		socket.init(nativeSocket);
 		return socket;
@@ -178,7 +181,9 @@ class Socket {
 		select([this], null, null, -1);
 	}
 
-	public function setBlocking(b:Bool):Void {} // TODO: Don't know how to implement this...
+	public function setBlocking(b:Bool):Void {
+		socket.setBlocking(b);
+	}
 
 	public function setFastSend(b:Bool):Void {
 		socket.setFastSend(b);
